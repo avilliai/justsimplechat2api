@@ -25,7 +25,7 @@ def _extract_token(request: Request) -> str:
 async def lifespan(app):
     accounts=AccountManager(); await accounts.load(); app.state.accounts=accounts; app.state.registrations=RegistrationManager(accounts)
     if pool.config.enabled: await pool.refresh()
-    if solver.pypasser_enabled: await solver.start_pypasser()
+    if solver.pypasser_enabled and not os.getenv("PYTEST_CURRENT_TEST"): await solver.start_pypasser()
     keep=asyncio.create_task(accounts.keep_alive())
     solver_keep=asyncio.create_task(solver.keep_alive()) if solver.enabled else None
     yield

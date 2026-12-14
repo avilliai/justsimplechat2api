@@ -15,6 +15,7 @@ class RegisterBody(BaseModel):
     count:int=Field(ge=1,le=100)
     kind:str="registered"
     concurrency:int|None=Field(default=None,ge=1,le=20)
+    email_mode:str=Field(default_factory=lambda:os.getenv("REGISTER_EMAIL_MODE","outlook"))
 
 class CaptchaSubmitBody(BaseModel):
     token_id:str
@@ -173,7 +174,8 @@ async def delete(id:str,s=Depends(state)):
 @router.post("/register")
 async def register(body:RegisterBody,s=Depends(state)):
     if body.kind not in {"registered","guest"}: raise HTTPException(400,"kind must be registered or guest")
-    return await s.registrations.start(body.count,body.kind,body.concurrency)
+    if body.email_mode not in {"outlook","worker"}: raise HTTPException(400,"email_mode must be outlook or worker")
+    return await s.registrations.start(body.count,body.kind,body.concurrency,body.email_mode)
 
 @router.post("/register/{job_id}/captcha")
 async def submit_captcha(job_id:str,body:CaptchaSubmitBody,s=Depends(state)):

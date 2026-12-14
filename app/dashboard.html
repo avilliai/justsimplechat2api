@@ -459,6 +459,13 @@ dialog::backdrop{background:rgba(0,0,0,.68);backdrop-filter:blur(3px)}
         <option value="guest">Guest 账号（免 Turnstile · 受 IP 限额约束）</option>
       </select>
     </div>
+    <div class="field">
+      <label for="regEmailMode">正式账号邮箱来源</label>
+      <select id="regEmailMode">
+        <option value="outlook">Outlook OAuth 邮箱池</option>
+        <option value="worker">Cloudflare Worker 临时邮箱</option>
+      </select>
+    </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
       <div class="field" style="margin-bottom:0">
         <label for="regCount">注册数量 (1 - 100)</label>
@@ -842,6 +849,7 @@ function renderJobs() {
       <div class="job-top">
         <div class="job-meta">
           <span class="tag ${j.kind === 'registered' ? 'reg' : 'guest'}">${esc(j.kind)}</span>
+          ${j.email_mode ? `<span class="tag">邮箱 ${esc(j.email_mode)}</span>` : ''}
           <span class="num">目标 <strong>${j.target}</strong></span>
           ${j.concurrency ? `<span class="tag num">并发 ${j.concurrency}</span>` : ''}
           <span class="num" style="color:#4ade80">成功 ${j.completed}</span>
@@ -1071,13 +1079,14 @@ async function bulkAction(action) {
 async function startRegister() {
   try {
     const kind = $('regKind').value;
+    const email_mode = $('regEmailMode').value;
     const count = Math.max(1, Math.min(100, Number($('regCount').value) || 1));
     const concurrency = Math.max(1, Math.min(20, Number($('regConcurrency').value) || 2));
     localStorage.setItem('regConcurrency', String(concurrency));
-    await api('/register', { method: 'POST', body: JSON.stringify({ kind, count, concurrency }) });
+    await api('/register', { method: 'POST', body: JSON.stringify({ kind, email_mode, count, concurrency }) });
     closeModal('dlgRegister');
     switchTab('jobs');
-    toast(`已启动 ${count} 个 ${kind} 注册任务（并发 ${concurrency}）`, 'ok');
+    toast(`已启动 ${count} 个 ${kind} 注册任务（邮箱 ${email_mode}，并发 ${concurrency}）`, 'ok');
     await loadAll();
   } catch (e) { toast('创建任务失败: ' + e.message, 'err'); }
 }

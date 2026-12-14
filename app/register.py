@@ -156,15 +156,21 @@ class RegistrationManager:
         account = await self.accounts.add({"kind": "guest", "email": None, "cookie": cookie, "upstream_id": session.get("user", {}).get("id")})
         return await self.accounts.check(account)
 
-    async def registered(self, job):
-        self.event(job, "email", "allocating Outlook mailbox")
-        mailbox = await outlook_pool.allocate()
-        email = mailbox.address
+    async def registered(self, job, email_mode="outlook"):
+        email_mode=(email_mode or "outlook").strip().lower()
+        if email_mode not in {"outlook","worker"}: raise RuntimeError("email_mode must be outlook or worker")
+        mailbox=None; jwt=None
+        if email_mode == "outlook":
+            self.event(job, "email", "allocating Outlook mailbox")
+            mailbox=await outlook_pool.allocate(); email=mailbox.address
+        else:
+            self.event(job, "email", "creating Cloudflare Worker mailbox")
+            jwt,email=await self.email()
         marked_used = False
         job["current_email"] = email
-        self.event(job, "email", f"Outlook mailbox allocated: {email}")
+        self.event(job, "email", f"{email_mode} mailbox ready: {email}")
         try:
-            existing_ids = await outlook_pool.snapshot(mailbox)
+            existing_ids = await outlook_pool.snapshot(mailbox) if mailbox else None
             password = "A!" + "".join(random.choices(string.ascii_letters + string.digits, k=14))
             proxy = await pool.get("register:" + email)
             # Clerk's frontend API. Browser Clerk requests use Origin only. Origin + Authorization is forbidden.
@@ -207,9 +213,9 @@ class RegistrationManager:
                 sid = signup.get("id")
                 if not response.is_success or not sid:
                     if _is_email_taken_error(signup_payload):
-                        await outlook_pool.mark_used(email)
-                        marked_used = True
-                        self.event(job, "email", f"email already registered on Clerk; marked used: {email}", "warning")
+                        if mailbox:
+                            await outlook_pool.mark_used(email); marked_used = True
+                        self.event(job, "email", f"email already registered on Clerk: {email}", "warning")
                     raise RuntimeError(f"Clerk sign-up HTTP {response.status_code}: {signup_payload}")
                 self.event(job, "signup", f"sign-up created: {sid}")
 
@@ -218,7 +224,7 @@ class RegistrationManager:
                     raise RuntimeError(f"prepare verification HTTP {response.status_code}: {response.text[:800]}")
                 self.event(job, "verification", "verification email requested; polling mailbox")
 
-                code = await outlook_pool.wait_code(mailbox, existing_ids)
+                code = await outlook_pool.wait_code(mailbox, existing_ids) if mailbox else await self.code(jwt)
                 self.event(job, "verification", "verification code received")
 
                 response = await c.post(
@@ -239,6 +245,7 @@ class RegistrationManager:
 
             account = await self.accounts.add({
                 "kind": "registered",
+                "email_provider": email_mode,
                 "email": email,
                 "password": password,
                 "cookie": cookie,
@@ -247,8 +254,8 @@ class RegistrationManager:
                 "clerk_org_id": clerk_org,
                 "clerk_session_expire_at": clerk_exp,
             })
-            await outlook_pool.mark_used(email)
-            marked_used = True
+            if mailbox:
+                await outlook_pool.mark_used(email); marked_used = True
             await self.accounts.check(account)
             self.event(job, "complete", f"account saved: {email}")
             return account
@@ -258,15 +265,17 @@ class RegistrationManager:
             self.event(job, "email", f"Outlook mailbox unusable; marked used: {email} ({exc})", "warning")
             raise
         finally:
-            if not marked_used:
+            if mailbox and not marked_used:
                 await outlook_pool.release(email)
 
-    async def start(self, count, kind="registered", concurrency=None):
+    async def start(self, count, kind="registered", concurrency=None, email_mode=None):
+        email_mode=(email_mode or os.getenv("REGISTER_EMAIL_MODE","outlook")).strip().lower()
         default_conc = max(1, int(os.getenv("REGISTER_CONCURRENCY", "2")))
         eff_conc = max(1, min(int(concurrency if concurrency is not None else default_conc), count, 20))
         job = {
             "id": str(int(time.time() * 1000)),
             "kind": kind,
+            "email_mode": email_mode if kind == "registered" else None,
             "target": count,
             "concurrency": eff_conc,
             "completed": 0,
@@ -278,7 +287,7 @@ class RegistrationManager:
             "created_at": time.time(),
         }
         self.jobs[job["id"]] = job
-        self.event(job, "start", f"registration task started: kind={kind}, target={count}, concurrency={eff_conc}")
+        self.event(job, "start", f"registration task started: kind={kind}, email_mode={email_mode}, target={count}, concurrency={eff_conc}")
 
         async def run():
             sem = asyncio.Semaphore(eff_conc)
@@ -286,7 +295,7 @@ class RegistrationManager:
             async def one():
                 async with sem:
                     try:
-                        await (self.guest() if kind == "guest" else self.registered(job))
+                        await (self.guest() if kind == "guest" else self.registered(job,email_mode))
                         job["completed"] += 1
                     except Exception as exc:
                         job["failed"] += 1
