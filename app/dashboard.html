@@ -442,7 +442,7 @@ dialog::backdrop{background:rgba(0,0,0,.68);backdrop-filter:blur(3px)}
   <!-- TAB 3: REGISTRATION JOBS -->
   <section class="pane" id="pane-jobs">
     <div id="turnstileNotice" class="notice" style="display:none">
-      当前服务器已关闭 Turnstile 求解器（<code>TURNSTILE_SOLVER_ENABLED=false</code>）。无需 Turnstile 的功能（导入 Cookie、Guest 注册、已有正式账号自动 60s JWT 续期与 7 天 Outlook 验证码重登）均不受影响。
+      当前未检测到运行中的本地或远程 Turnstile Solver（程序不会自动拉起求解器进程）。发起正式注册时，任务会在人机验证环节自动暂停并在下方展示手动验证面板，由你完成验证后提交 token 继续。
     </div>
     <div id="jobsList"><div class="panel"><div class="empty-state">暂无后台注册任务</div></div></div>
   </section>
@@ -459,9 +459,15 @@ dialog::backdrop{background:rgba(0,0,0,.68);backdrop-filter:blur(3px)}
         <option value="guest">Guest 账号（免 Turnstile · 受 IP 限额约束）</option>
       </select>
     </div>
-    <div class="field" style="margin-bottom:0">
-      <label for="regCount">注册数量 (1 - 100)</label>
-      <input id="regCount" type="number" min="1" max="100" value="1">
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+      <div class="field" style="margin-bottom:0">
+        <label for="regCount">注册数量 (1 - 100)</label>
+        <input id="regCount" type="number" min="1" max="100" value="1">
+      </div>
+      <div class="field" style="margin-bottom:0">
+        <label for="regConcurrency">并发数量 (1 - 20)</label>
+        <input id="regConcurrency" type="number" min="1" max="20" value="2">
+      </div>
     </div>
   </div>
   <div class="dlg-foot">
@@ -536,6 +542,8 @@ const state = {
   selected: new Set(),
   busyRows: new Set(),
   openJobs: new Set(),
+  captchaDrafts: {},
+  lastPendingCaptchaCount: 0,
   autoRefresh: true,
   authed: true,
   timer: null,
@@ -558,6 +566,11 @@ function toast(msg, kind = 'info') {
 
 function openModal(id) {
   if (id === 'dlgKey') $('dlgKeyInput').value = getKey();
+  if (id === 'dlgRegister') {
+    const saved = Number(localStorage.getItem('regConcurrency'));
+    const fallback = (state.overview && state.overview.default_register_concurrency) || 2;
+    $('regConcurrency').value = saved >= 1 && saved <= 20 ? saved : fallback;
+  }
   $(id).showModal();
 }
 function closeModal(id) { $(id).close(); }
@@ -686,7 +699,15 @@ function renderOverview() {
     $('kpiExpiry').style.color = 'var(--text)';
   }
   $('kpiProxySub').textContent = o.proxy && o.proxy.enabled ? `代理 ${o.proxy.ready}/${o.proxy.total}` : '直连模式（代理已关）';
-  $('turnstileNotice').style.display = o.turnstile && o.turnstile.enabled === false ? 'block' : 'none';
+  $('turnstileNotice').style.display = o.turnstile && (o.turnstile.enabled === false || o.turnstile.manual_fallback) ? 'block' : 'none';
+  const pendingCount = (o.jobs || []).reduce((acc, j) => acc + ((j.pending_captchas || []).length), 0);
+  $('cntJobs').textContent = pendingCount > 0 ? `${(o.jobs || []).length} · 待验证 ${pendingCount}` : String((o.jobs || []).length);
+  $('cntJobs').style.background = pendingCount > 0 ? 'var(--amber-soft)' : '';
+  $('cntJobs').style.color = pendingCount > 0 ? '#fbbf24' : '';
+  if (pendingCount > state.lastPendingCaptchaCount) {
+    toast(`有 ${pendingCount} 条注册任务正在等待你手动提交人机验证 token`, 'info');
+  }
+  state.lastPendingCaptchaCount = pendingCount;
 }
 
 function filteredAccounts() {
@@ -790,15 +811,39 @@ function renderJobs() {
     $('jobsList').innerHTML = '<div class="panel"><div class="empty-state">暂无后台注册任务</div></div>';
     return;
   }
+  const activeEl = document.activeElement;
+  if (activeEl && activeEl.dataset && activeEl.dataset.captchaInput) {
+    // Do not wipe input box while user is actively typing a captcha token
+    return;
+  }
   $('jobsList').innerHTML = jobs.slice().reverse().map(j => {
     const pct = j.target ? Math.min(100, Math.round((j.completed + j.failed) / j.target * 100)) : 0;
     const isOpen = state.openJobs.has(j.id) || (j.running && !state.openJobs.has('closed:' + j.id));
     const logs = (j.logs || []).map(x => `${new Date(x.time * 1000).toLocaleTimeString()} [${x.stage}] ${x.message}`).join('\n');
+    const pending = (j.pending_captchas || []).map(p => {
+      const draft = state.captchaDrafts[p.token_id] || '';
+      return `<div style="margin:10px 0;padding:12px 14px;border-radius:8px;background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.35)">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+          <strong style="color:#fcd34d;font-size:13px">等待手动人机验证 · <span class="mono">${esc(p.email)}</span></strong>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <a href="${esc(p.page_url)}" target="_blank" rel="noopener" style="font-size:12px;color:var(--accent);text-decoration:none;padding:4px 8px;border:1px solid rgba(56,189,248,.35);border-radius:6px">打开注册页 &nearr;</a>
+            <button class="sm" data-sitekey="${esc(p.sitekey)}" onclick="copyText(this.dataset.sitekey,'已复制 Turnstile sitekey')">复制 Sitekey</button>
+          </div>
+        </div>
+        <div style="font-size:12px;color:var(--text-2);margin-bottom:8px">未检测到本地/远程求解器，请在浏览器完成 Turnstile 验证后粘贴 <code class="mono">cf-turnstile-response</code> token（未提交或取消不会标记该邮箱为已用）。</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <input type="text" data-captcha-input="${esc(p.token_id)}" value="${esc(draft)}" oninput="state.captchaDrafts[this.dataset.captchaInput]=this.value" placeholder="粘贴 Turnstile token..." style="flex:1;min-width:220px;font-family:var(--mono);font-size:12px">
+          <button class="sm primary" onclick="submitManualCaptcha('${esc(j.id)}','${esc(p.token_id)}',false)">提交继续</button>
+          <button class="sm danger" onclick="submitManualCaptcha('${esc(j.id)}','${esc(p.token_id)}',true)">取消</button>
+        </div>
+      </div>`;
+    }).join('');
     return `<div class="job-card">
       <div class="job-top">
         <div class="job-meta">
           <span class="tag ${j.kind === 'registered' ? 'reg' : 'guest'}">${esc(j.kind)}</span>
           <span class="num">目标 <strong>${j.target}</strong></span>
+          ${j.concurrency ? `<span class="tag num">并发 ${j.concurrency}</span>` : ''}
           <span class="num" style="color:#4ade80">成功 ${j.completed}</span>
           <span class="num" style="color:#fb7185">失败 ${j.failed}</span>
           <span class="tag">${j.running ? '运行中' : '已结束'}</span>
@@ -807,6 +852,7 @@ function renderJobs() {
         <span style="font-size:12px;color:var(--muted)">${relTime(j.created_at)}</span>
       </div>
       <div class="bar" style="margin-bottom:8px"><span class="${j.failed && !j.completed ? 'bad' : 'accent'}" style="width:${pct}%"></span></div>
+      ${pending}
       <details ${isOpen ? 'open' : ''} ontoggle="toggleJobDetails('${j.id}', this.open)">
         <summary style="cursor:pointer;font-size:12.5px;color:var(--text-2)">执行日志 (${(j.logs || []).length})</summary>
         <div class="job-log">${esc(logs) || '暂无日志'}</div>
@@ -814,6 +860,16 @@ function renderJobs() {
       </details>
     </div>`;
   }).join('');
+}
+async function submitManualCaptcha(jobId, tokenId, cancel) {
+  const token = (state.captchaDrafts[tokenId] || '').trim();
+  if (!cancel && !token) { toast('请先粘贴验证 token', 'err'); return; }
+  try {
+    await api(`/register/${jobId}/captcha`, { method: 'POST', body: JSON.stringify({ token_id: tokenId, token, cancel }) });
+    delete state.captchaDrafts[tokenId];
+    toast(cancel ? '已取消该条人机验证（邮箱未消耗）' : '验证 token 已提交，任务继续执行', cancel ? 'info' : 'ok');
+    await loadAll();
+  } catch (e) { toast('提交失败: ' + e.message, 'err'); }
 }
 function toggleJobDetails(id, open) {
   if (open) { state.openJobs.add(id); state.openJobs.delete('closed:' + id); }
@@ -1016,10 +1072,12 @@ async function startRegister() {
   try {
     const kind = $('regKind').value;
     const count = Math.max(1, Math.min(100, Number($('regCount').value) || 1));
-    await api('/register', { method: 'POST', body: JSON.stringify({ kind, count }) });
+    const concurrency = Math.max(1, Math.min(20, Number($('regConcurrency').value) || 2));
+    localStorage.setItem('regConcurrency', String(concurrency));
+    await api('/register', { method: 'POST', body: JSON.stringify({ kind, count, concurrency }) });
     closeModal('dlgRegister');
     switchTab('jobs');
-    toast(`已启动 ${count} 个 ${kind} 注册任务`, 'ok');
+    toast(`已启动 ${count} 个 ${kind} 注册任务（并发 ${concurrency}）`, 'ok');
     await loadAll();
   } catch (e) { toast('创建任务失败: ' + e.message, 'err'); }
 }

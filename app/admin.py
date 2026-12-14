@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import time
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
@@ -13,6 +14,12 @@ router=APIRouter()
 class RegisterBody(BaseModel):
     count:int=Field(ge=1,le=100)
     kind:str="registered"
+    concurrency:int|None=Field(default=None,ge=1,le=20)
+
+class CaptchaSubmitBody(BaseModel):
+    token_id:str
+    token:str=""
+    cancel:bool=False
 
 class ImportBody(BaseModel):
     cookies:list[str]
@@ -61,6 +68,7 @@ async def overview(s=Depends(state)):
         "guest":sum(x.get("kind")=="guest" for x in items),
         "imported":sum(x.get("kind")=="imported" for x in items),
         "earliest_session_expire_at":min(expiries) if expiries else None,
+        "default_register_concurrency":max(1,min(20,int(os.getenv("REGISTER_CONCURRENCY","2")))),
         "proxy":pool.status(),
         "turnstile":solver.status(),
         "jobs":list(s.registrations.jobs.values())[-20:],
@@ -165,7 +173,16 @@ async def delete(id:str,s=Depends(state)):
 @router.post("/register")
 async def register(body:RegisterBody,s=Depends(state)):
     if body.kind not in {"registered","guest"}: raise HTTPException(400,"kind must be registered or guest")
-    return await s.registrations.start(body.count,body.kind)
+    return await s.registrations.start(body.count,body.kind,body.concurrency)
+
+@router.post("/register/{job_id}/captcha")
+async def submit_captcha(job_id:str,body:CaptchaSubmitBody,s=Depends(state)):
+    try:
+        return s.registrations.submit_captcha(job_id,body.token_id,body.token,body.cancel)
+    except KeyError as exc:
+        raise HTTPException(404,str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400,str(exc)) from exc
 
 @router.post("/proxy/refresh")
 async def proxy_refresh():

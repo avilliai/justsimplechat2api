@@ -25,7 +25,6 @@ def _extract_token(request: Request) -> str:
 async def lifespan(app):
     accounts=AccountManager(); await accounts.load(); app.state.accounts=accounts; app.state.registrations=RegistrationManager(accounts)
     if pool.config.enabled: await pool.refresh()
-    if solver.enabled and solver.local_enabled: await solver.start_local()
     keep=asyncio.create_task(accounts.keep_alive())
     solver_keep=asyncio.create_task(solver.keep_alive()) if solver.enabled else None
     yield
@@ -33,7 +32,6 @@ async def lifespan(app):
     if solver_keep: solver_keep.cancel()
     tasks=[t for t in (keep,solver_keep) if t is not None]
     await asyncio.gather(*tasks,return_exceptions=True)
-    if solver.enabled and solver.local_enabled: await solver.stop_local()
 
 def create_app():
     logging.basicConfig(level=getattr(logging,os.getenv("LOG_LEVEL","INFO").upper(),logging.INFO),format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -56,5 +54,5 @@ def create_app():
     @app.get("/health")
     async def health():
         solver_status=solver.status()
-        return {"status":"ok" if not solver.enabled or solver_status["healthy"] else "degraded","proxy_enabled":pool.config.enabled,"turnstile_solver":solver_status}
+        return {"status":"ok","proxy_enabled":pool.config.enabled,"turnstile_solver":solver_status}
     return app
