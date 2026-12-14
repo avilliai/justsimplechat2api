@@ -25,6 +25,7 @@ def _extract_token(request: Request) -> str:
 async def lifespan(app):
     accounts=AccountManager(); await accounts.load(); app.state.accounts=accounts; app.state.registrations=RegistrationManager(accounts)
     if pool.config.enabled: await pool.refresh()
+    if solver.pypasser_enabled: await solver.start_pypasser()
     keep=asyncio.create_task(accounts.keep_alive())
     solver_keep=asyncio.create_task(solver.keep_alive()) if solver.enabled else None
     yield
@@ -32,6 +33,7 @@ async def lifespan(app):
     if solver_keep: solver_keep.cancel()
     tasks=[t for t in (keep,solver_keep) if t is not None]
     await asyncio.gather(*tasks,return_exceptions=True)
+    await solver.stop_pypasser()
 
 def create_app():
     logging.basicConfig(level=getattr(logging,os.getenv("LOG_LEVEL","INFO").upper(),logging.INFO),format="%(asctime)s %(levelname)s %(name)s %(message)s")

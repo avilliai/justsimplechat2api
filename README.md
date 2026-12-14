@@ -16,6 +16,7 @@ python main.py
 
 ## 行为
 
+- 启动时自动拉起本机 PyPasser Turnstile 服务（`127.0.0.1:5073`），优先尝试 PyPasser；失败后继续尝试原 5072 Solver 和配置的远程 Solver。
 - 正式注册从 `OUTLOOK_ACCOUNT_FILE` 读取 `邮箱----密码----client_id----refresh_token`，通过 OAuth2 + IMAP（失败时使用 Outlook REST）读取 Clerk 验证码；仅在注册成功、邮箱已被注册或邮箱本身不可用（OAuth/IMAP 鉴权失效）时才写入 `data/outlook_used.json`，其它失败会自动释放邮箱回到号池。
 - Clerk 正式账号在注册完成及探活/聊天时会自动完成 `choose-organization` 组织激活，并通过 `__client` 自动签发与按需续期 60 秒有效期的 `__session` JWT；后台保活同时追踪 7 天会话到期时间，到期前 6 小时或会话失效时会自动使用邮箱密码 + Outlook OAuth 验证码重登续期（无需 Turnstile）。
 - `GET /v1/models` 会动态拉取并缓存上游 `justsimple.chat/api/models` 当前可用的免费模型列表，上游不可达时回退到内置默认列表。

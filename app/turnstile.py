@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import time
+from pathlib import Path
 from urllib.parse import urljoin
 
 import httpx
@@ -33,6 +34,10 @@ class TurnstileSolver:
         self.local_url = (raw_local.rstrip("/") + "/") if raw_local else ""
         self.local_enabled = env_bool("TURNSTILE_LOCAL_ENABLED", True)
         self.local_preferred = env_bool("TURNSTILE_LOCAL_PREFERRED", True)
+        self.pypasser_enabled = env_bool("PYPASSER_ENABLED", True)
+        self.pypasser_url = os.getenv("PYPASSER_URL", "http://127.0.0.1:5073/").rstrip("/") + "/"
+        self.pypasser_path = Path(os.getenv("PYPASSER_PATH", r"C:\Users\Administrator\PycharmProjects\PyPasser"))
+        self.pypasser_process = None
         self.active_url = self.local_url if (self.local_enabled and self.local_preferred and self.local_url) else self.base_url
         self.last_check = 0.0
         self.last_success = 0.0
@@ -42,7 +47,30 @@ class TurnstileSolver:
         ordered = (
             [self.local_url, self.base_url] if self.local_preferred else [self.base_url, self.local_url]
         ) if self.local_enabled else [self.base_url]
+        if self.pypasser_enabled:
+            ordered = [self.pypasser_url, *ordered]
         return [u for u in dict.fromkeys(ordered) if u]
+
+    async def start_pypasser(self):
+        if not self.pypasser_enabled: return False
+        try: await self._ping(self.pypasser_url); return True
+        except Exception: pass
+        python=self.pypasser_path/".venv"/"Scripts"/"python.exe"; api=self.pypasser_path/"api_service.py"
+        if not python.is_file() or not api.is_file(): self.last_error=f"PyPasser service missing: {api}"; return False
+        self.pypasser_process=await asyncio.create_subprocess_exec(str(python),str(api),"--host","127.0.0.1","--port","5073",cwd=str(self.pypasser_path),stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL,env={**os.environ,"PYTHONUTF8":"1","PYTHONIOENCODING":"utf-8"})
+        for _ in range(30):
+            await asyncio.sleep(1)
+            if self.pypasser_process.returncode is not None: self.last_error=f"PyPasser exited with code {self.pypasser_process.returncode}"; return False
+            try: await self._ping(self.pypasser_url); return True
+            except Exception: continue
+        self.last_error="PyPasser startup timeout"; return False
+
+    async def stop_pypasser(self):
+        if self.pypasser_process and self.pypasser_process.returncode is None:
+            self.pypasser_process.terminate()
+            try: await asyncio.wait_for(self.pypasser_process.wait(),10)
+            except asyncio.TimeoutError: self.pypasser_process.kill()
+        self.pypasser_process=None
 
     async def _get(self, path, params=None, base_url=None):
         target = base_url or self.active_url
@@ -173,6 +201,8 @@ class TurnstileSolver:
             "enabled": self.enabled,
             "url": self.active_url,
             "remote_url": self.base_url,
+            "pypasser_enabled": self.pypasser_enabled,
+            "pypasser_url": self.pypasser_url,
             "local_url": self.local_url,
             "local_enabled": self.local_enabled,
             "auto_launch": False,
