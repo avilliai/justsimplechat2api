@@ -4,4 +4,6 @@ __pycache__/
 .pytest_cache/
 data/accounts.json
 data/proxy_source_cache.txt
+data/outlook_used.json
+outlook_accounts.txt
 

@@ -2,10 +2,11 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 class Message(BaseModel):
-    role: Literal["system", "user", "assistant", "tool", "function"]
+    role: Literal["system", "developer", "user", "assistant", "tool", "function"]
     content: str | list[dict[str, Any]] | None = None
     name: str | None = None
     tool_call_id: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
 
 class ChatRequest(BaseModel):
     model: str = "google/gemini-3.5-flash-lite"

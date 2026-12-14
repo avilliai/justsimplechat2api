@@ -1,34 +1,117 @@
 from pathlib import Path
-import os
+import time
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
+from app.outlook import outlook_pool
 from app.proxy_pool import pool
+from app.turnstile import solver
+from app.upstream import UpstreamError, fetch_available_models, stream
 
 router=APIRouter()
-class RegisterBody(BaseModel): count:int=Field(ge=1,le=100); kind:str="registered"
-class ImportBody(BaseModel): cookies:list[str]
-class Indexes(BaseModel): ids:list[str]
+
+class RegisterBody(BaseModel):
+    count:int=Field(ge=1,le=100)
+    kind:str="registered"
+
+class ImportBody(BaseModel):
+    cookies:list[str]
+
+class Indexes(BaseModel):
+    ids:list[str]=Field(default_factory=list)
+
+class BulkToggleBody(BaseModel):
+    ids:list[str]=Field(default_factory=list)
+    enabled:bool
+
+class ChatTestBody(BaseModel):
+    model:str="google/gemini-3.5-flash-lite"
+    prompt:str=Field(min_length=1,max_length=4000)
 
 def state(request:Request): return request.app.state
 
+def public_account(x:dict):
+    return (
+        {k:v for k,v in x.items() if k not in {"cookie","password"}}
+        | {
+            "cookie_hint":x.get("cookie","")[:12]+"..." if x.get("cookie") else "",
+            "has_password":bool(x.get("password")),
+            "has_outlook":outlook_pool.find_by_address(x.get("email")) is not None,
+        }
+    )
+
 @router.get("/dashboard",response_class=HTMLResponse,include_in_schema=False)
-async def dashboard(): return Path(__file__).with_name("dashboard.html").read_text("utf-8")
+async def dashboard():
+    return HTMLResponse(
+        Path(__file__).with_name("dashboard.html").read_text("utf-8"),
+        headers={"Cache-Control":"no-store"},
+    )
 
 @router.get("/overview")
 async def overview(s=Depends(state)):
     items=s.accounts.items
-    return {"total":len(items),"alive":sum(x.get("alive",False) and x.get("enabled",True) and x.get("remaining") != 0 for x in items),"remaining":sum(x.get("remaining") or 0 for x in items if x.get("enabled",True)),"disabled":sum(not x.get("enabled",True) for x in items),"registered":sum(x.get("kind")=="registered" for x in items),"proxy":pool.status(),"jobs":list(s.registrations.jobs.values())[-20:]}
+    expiries=[x["clerk_session_expire_at"] for x in items if x.get("enabled",True) and x.get("alive",False) and isinstance(x.get("clerk_session_expire_at"),(int,float))]
+    return {
+        "total":len(items),
+        "alive":sum(x.get("alive",False) and x.get("enabled",True) and x.get("remaining") != 0 for x in items),
+        "remaining":sum(x.get("remaining") or 0 for x in items if x.get("enabled",True) and x.get("alive",False)),
+        "limit_total":sum(x.get("limit") or 0 for x in items if x.get("enabled",True) and x.get("alive",False)),
+        "disabled":sum(not x.get("enabled",True) for x in items),
+        "registered":sum(x.get("kind")=="registered" for x in items),
+        "guest":sum(x.get("kind")=="guest" for x in items),
+        "imported":sum(x.get("kind")=="imported" for x in items),
+        "earliest_session_expire_at":min(expiries) if expiries else None,
+        "proxy":pool.status(),
+        "turnstile":solver.status(),
+        "jobs":list(s.registrations.jobs.values())[-20:],
+    }
+
+@router.get("/models")
+async def admin_models():
+    ids=await fetch_available_models()
+    return {"models":ids,"count":len(ids)}
+
+@router.post("/chat/test")
+async def admin_chat_test(body:ChatTestBody,s=Depends(state)):
+    started=time.perf_counter()
+    try:
+        account=await s.accounts.select()
+    except RuntimeError as exc:
+        raise HTTPException(503,str(exc)) from exc
+    chunks=[]
+    try:
+        async for delta in stream(account,[{"role":"user","content":body.prompt}],body.model):
+            chunks.append(delta)
+        account["last_error"]=""
+        await s.accounts.save()
+    except UpstreamError as exc:
+        if exc.retryable:
+            account["failures"]=account.get("failures",0)+1
+            account["last_error"]=str(exc)
+            await s.accounts.save()
+        raise HTTPException(exc.status_code or 502,str(exc)) from exc
+    except Exception as exc:
+        account["failures"]=account.get("failures",0)+1
+        account["last_error"]=str(exc)
+        await s.accounts.save()
+        raise HTTPException(502,str(exc)) from exc
+    return {
+        "model":body.model,
+        "account":account.get("email") or account.get("upstream_id") or account["id"],
+        "latency_ms":round((time.perf_counter()-started)*1000),
+        "reply":"".join(chunks),
+    }
 
 @router.get("/accounts")
 async def accounts(s=Depends(state)):
-    return [{k:v for k,v in x.items() if k not in {"cookie","password"}}|{"cookie_hint":x.get("cookie","")[:10]+"..."} for x in s.accounts.items]
+    return [public_account(x) for x in s.accounts.items]
 
 @router.post("/accounts/import")
 async def import_accounts(body:ImportBody,s=Depends(state)):
     added=[]
     for cookie in body.cookies:
-        if cookie.strip(): added.append(await s.accounts.add({"kind":"imported","email":None,"cookie":cookie.strip()}))
+        if cookie.strip():
+            added.append(await s.accounts.add({"kind":"imported","email":None,"cookie":cookie.strip()}))
     return {"added":len(added)}
 
 def find(s,id):
@@ -36,22 +119,48 @@ def find(s,id):
     if not item: raise HTTPException(404,"account not found")
     return item
 
+@router.post("/accounts/bulk/check")
+async def bulk_check(body:Indexes,s=Depends(state)):
+    targets=[find(s,id) for id in body.ids] if body.ids else list(s.accounts.items)
+    await s.accounts.check_all(targets)
+    return {"checked":len(targets)}
+
+@router.post("/accounts/bulk/toggle")
+async def bulk_toggle(body:BulkToggleBody,s=Depends(state)):
+    targets=[find(s,id) for id in body.ids]
+    for item in targets:
+        item["enabled"]=body.enabled
+    await s.accounts.save()
+    return {"updated":len(targets),"enabled":body.enabled}
+
+@router.post("/accounts/bulk/delete")
+async def bulk_delete(body:Indexes,s=Depends(state)):
+    id_set=set(body.ids)
+    before=len(s.accounts.items)
+    s.accounts.items=[x for x in s.accounts.items if x["id"] not in id_set]
+    await s.accounts.save()
+    return {"deleted":before-len(s.accounts.items)}
+
 @router.post("/accounts/{id}/check")
-async def check(id:str,s=Depends(state)): return await s.accounts.check(find(s,id))
+async def check(id:str,s=Depends(state)):
+    return public_account(await s.accounts.check(find(s,id)))
+
+@router.post("/accounts/{id}/relogin")
+async def relogin(id:str,s=Depends(state)):
+    item=find(s,id)
+    try:
+        updated=await s.accounts.relogin(item)
+    except Exception as exc:
+        raise HTTPException(400,str(exc)) from exc
+    return public_account(updated)
 
 @router.patch("/accounts/{id}/toggle")
 async def toggle(id:str,s=Depends(state)):
-    item=find(s,id); item["enabled"]=not item.get("enabled",True); await s.accounts.save(); return item
+    item=find(s,id); item["enabled"]=not item.get("enabled",True); await s.accounts.save(); return public_account(item)
 
 @router.delete("/accounts/{id}")
 async def delete(id:str,s=Depends(state)):
     find(s,id); s.accounts.items=[x for x in s.accounts.items if x["id"]!=id]; await s.accounts.save(); return {"deleted":id}
-
-@router.post("/accounts/bulk/check")
-async def bulk_check(body:Indexes,s=Depends(state)):
-    results=[]
-    for id in body.ids: results.append(await s.accounts.check(find(s,id)))
-    return {"checked":len(results)}
 
 @router.post("/register")
 async def register(body:RegisterBody,s=Depends(state)):
@@ -59,4 +168,5 @@ async def register(body:RegisterBody,s=Depends(state)):
     return await s.registrations.start(body.count,body.kind)
 
 @router.post("/proxy/refresh")
-async def proxy_refresh(): await pool.refresh(force=True); return pool.status()
+async def proxy_refresh():
+    await pool.refresh(force=True); return pool.status()

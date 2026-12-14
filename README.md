@@ -16,6 +16,11 @@ python main.py
 
 ## 行为
 
+- 正式注册从 `OUTLOOK_ACCOUNT_FILE` 读取 `邮箱----密码----client_id----refresh_token`，通过 OAuth2 + IMAP（失败时使用 Outlook REST）读取 Clerk 验证码；已分配邮箱记录在 `data/outlook_used.json`，避免重复注册。
+- Clerk 正式账号在注册完成及探活/聊天时会自动完成 `choose-organization` 组织激活，并通过 `__client` 自动签发与按需续期 60 秒有效期的 `__session` JWT；后台保活同时追踪 7 天会话到期时间，到期前 6 小时或会话失效时会自动使用邮箱密码 + Outlook OAuth 验证码重登续期（无需 Turnstile）。
+- `GET /v1/models` 会动态拉取并缓存上游 `justsimple.chat/api/models` 当前可用的免费模型列表，上游不可达时回退到内置默认列表。
+- 注册流程通过 Turnstile Solver 获取 Clerk 注册所需 token。默认优先以有头浏览器模式自动启动并调用本机 `C:\Users\Administrator\PycharmProjects\Turnstile-Solver-NEW`（`127.0.0.1:5072`），不可用时回退到 `TURNSTILE_SOLVER_URL`；服务器无桌面环境时可设置 `TURNSTILE_LOCAL_HEADLESS=true`。后台会周期探活，当前节点和状态显示在 `GET /health`。
+
 - `GET /api/rate-limit/check` 用于探活、配额同步和周期保活；额度为 0 的账号不会参与调度。
 - `PROXY_POOL_ENABLED=false` 为默认值。开启后才拉取代理，并按账号维持粘性绑定；不可用代理会冷却并轮换。
 - 聊天和伪函数调用均按 `CHAT_MAX_RETRIES` 重试，使用指数退避和 10% 抖动。函数参数缺失也会重新生成。

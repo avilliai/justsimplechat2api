@@ -1,8 +1,11 @@
 import asyncio, logging, os, random, re, string, time
 import httpx
 import requests
+from app.clerk import activate_clerk_client, format_cookies
 from app.config import load_registration_env
 from app.proxy_pool import pool
+from app.turnstile import solver
+from app.outlook import outlook_pool
 
 load_registration_env()
 logger = logging.getLogger(__name__)
@@ -49,36 +52,45 @@ class RegistrationManager:
     async def guest(self):
         async with httpx.AsyncClient(follow_redirects=True,timeout=30,trust_env=False) as c:
             r=await c.get("https://justsimple.chat/api/auth/guest?redirectUrl=/chat"); r.raise_for_status(); session=(await c.get("https://justsimple.chat/api/auth/session")).json()
-            cookie="; ".join(f"{k}={v}" for k,v in c.cookies.items())
-        return await self.accounts.add({"kind":"guest","email":None,"cookie":cookie,"upstream_id":session.get("user",{}).get("id")})
+            cookie=format_cookies({ck.name:ck.value for ck in c.cookies.jar if ck.name and ck.value})
+        account=await self.accounts.add({"kind":"guest","email":None,"cookie":cookie,"upstream_id":session.get("user",{}).get("id")})
+        return await self.accounts.check(account)
     async def registered(self, job):
-        self.event(job,"email","creating temporary mailbox")
-        jwt,email=await self.email(); job["current_email"]=email; self.event(job,"email",f"mailbox created: {email}")
+        self.event(job,"email","allocating Outlook mailbox")
+        mailbox=await outlook_pool.allocate(); email=mailbox.address; existing_ids=await outlook_pool.snapshot(mailbox)
+        job["current_email"]=email; self.event(job,"email",f"Outlook mailbox allocated: {email}")
         password="A!"+"".join(random.choices(string.ascii_letters+string.digits,k=14)); proxy=await pool.get("register:"+email)
         # Clerk's frontend API. The published key identifies the instance; no secret key is used.
         # Browser Clerk requests use Origin only. Origin + Authorization is explicitly forbidden.
         headers={"Content-Type":"application/x-www-form-urlencoded","Origin":"https://justsimple.chat"}
         params={"_clerk_js_version":"6.33.2"}
         async with httpx.AsyncClient(base_url="https://clerk.justsimple.chat",proxy=proxy,timeout=30,follow_redirects=True,trust_env=False) as c:
+            self.event(job,"captcha","requesting Turnstile token")
+            token=await solver.solve("https://justsimple.chat/register",os.getenv("TURNSTILE_SITEKEY","0x4AAAAAAAWXJGBD7bONzLBd"),action="signup")
+            self.event(job,"captcha","Turnstile token ready")
             self.event(job,"clerk_client","creating Clerk browser client")
             response=await c.post("/v1/client",headers=headers,params=params)
             client_payload=self.clerk_json(response); client=client_payload.get("response",client_payload); client_id=client.get("id")
             if not response.is_success or not client_id: raise RuntimeError(f"Clerk client HTTP {response.status_code}: {client_payload}")
             self.event(job,"clerk_client",f"client created: {client_id}")
-            response=await c.post("/v1/client/sign_ups",headers=headers,params=params,data={"email_address":email,"password":password})
+            response=await c.post("/v1/client/sign_ups",headers=headers,params=params,data={"email_address":email,"password":password,"captcha_token":token,"captcha_widget_type":"smart"})
             signup_payload=self.clerk_json(response); signup=signup_payload.get("response",signup_payload); sid=signup.get("id")
             if not response.is_success or not sid: raise RuntimeError(f"Clerk sign-up HTTP {response.status_code}: {signup_payload}")
             self.event(job,"signup",f"sign-up created: {sid}")
             response=await c.post(f"/v1/client/sign_ups/{sid}/prepare_verification",headers=headers,params=params,data={"strategy":"email_code"})
             if not response.is_success: raise RuntimeError(f"prepare verification HTTP {response.status_code}: {response.text[:800]}")
             self.event(job,"verification","verification email requested; polling mailbox")
-            code=await self.code(jwt)
+            code=await outlook_pool.wait_code(mailbox,existing_ids)
             self.event(job,"verification","verification code received")
             response=await c.post(f"/v1/client/sign_ups/{sid}/attempt_verification",headers=headers,params=params,data={"strategy":"email_code","code":code})
             done_payload=self.clerk_json(response); done=done_payload.get("response",done_payload)
             if not response.is_success or done.get("status")!="complete": raise RuntimeError(f"Clerk verification HTTP {response.status_code}: {done_payload}")
-            cookie="; ".join(f"{k}={v}" for k,v in c.cookies.items())
-        account=await self.accounts.add({"kind":"registered","email":email,"password":password,"cookie":cookie,"upstream_id":done.get("created_user_id")})
+            self.event(job,"organization","activating Clerk organization and session")
+            clerk_sid,clerk_org,_,clerk_exp=await activate_clerk_client(c,session_id=done.get("created_session_id"))
+            self.event(job,"organization",f"Clerk session activated: session={clerk_sid}, org={clerk_org}")
+            cookie=format_cookies({ck.name:ck.value for ck in c.cookies.jar if ck.name and ck.value})
+        account=await self.accounts.add({"kind":"registered","email":email,"password":password,"cookie":cookie,"upstream_id":done.get("created_user_id"),"clerk_session_id":clerk_sid,"clerk_org_id":clerk_org,"clerk_session_expire_at":clerk_exp})
+        await self.accounts.check(account)
         self.event(job,"complete",f"account saved: {email}"); return account
     async def start(self,count,kind="registered"):
         job={"id":str(int(time.time()*1000)),"kind":kind,"target":count,"completed":0,"failed":0,"running":True,"errors":[],"logs":[],"created_at":time.time()}; self.jobs[job["id"]]=job; self.event(job,"start",f"registration task started: kind={kind}, target={count}")
