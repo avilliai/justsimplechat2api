@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 
+from app.http_pool import client_transport_kwargs
 from app.outlook import outlook_pool
 
 logger = logging.getLogger(__name__)
@@ -218,7 +219,7 @@ async def relogin_clerk_account(
 
     async with httpx.AsyncClient(
         base_url=CLERK_BASE_URL,
-        proxy=proxy,
+        **client_transport_kwargs(proxy),
         timeout=30,
         follow_redirects=True,
         trust_env=False,
@@ -371,7 +372,7 @@ class ClerkSessionCache:
             async with httpx.AsyncClient(
                 base_url=CLERK_BASE_URL,
                 cookies=jar,
-                proxy=proxy,
+                **client_transport_kwargs(proxy),
                 timeout=20,
                 follow_redirects=True,
                 trust_env=False,

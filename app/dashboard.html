@@ -308,16 +308,17 @@ dialog::backdrop{background:rgba(0,0,0,.68);backdrop-filter:blur(3px)}
       <div class="kpi-val num" id="kpiModels">-</div>
       <div class="kpi-sub"><span>动态同步 /api/models</span></div>
     </div>
-    <div class="kpi">
-      <div class="kpi-label"><span>会话保活 &amp; 代理</span></div>
+    <div class="kpi" style="cursor:pointer" onclick="switchTab('proxy')" title="点击管理代理池和轮询策略">
+      <div class="kpi-label"><span>会话保活 &amp; 代理</span><span style="color:var(--accent);font-size:11.5px">配置 &rarr;</span></div>
       <div class="kpi-val num" id="kpiExpiry" style="font-size:19px">-</div>
-      <div class="kpi-sub"><span id="kpiProxySub">代理池已关闭</span><button class="sm ghost" style="padding:1px 6px" onclick="refreshProxy()">刷新代理</button></div>
+      <div class="kpi-sub"><span id="kpiProxySub">代理池已关闭</span><button class="sm ghost" style="padding:1px 6px" onclick="event.stopPropagation();refreshProxy()">刷新代理</button></div>
     </div>
   </section>
 
   <div class="tabs-row">
     <div class="tabs">
       <button class="tab active" data-tab="pool" onclick="switchTab('pool')">账号池 <span class="tab-count num" id="cntPool">0</span></button>
+      <button class="tab" data-tab="proxy" onclick="switchTab('proxy')">代理池 <span class="tab-count num" id="cntProxy">0/0</span></button>
       <button class="tab" data-tab="playground" onclick="switchTab('playground')">API 调试与模型 <span class="tab-count num" id="cntModels">0</span></button>
       <button class="tab" data-tab="jobs" onclick="switchTab('jobs')">注册任务 <span class="tab-count num" id="cntJobs">0</span></button>
     </div>
@@ -380,7 +381,115 @@ dialog::backdrop{background:rgba(0,0,0,.68);backdrop-filter:blur(3px)}
     </div>
   </section>
 
-  <!-- TAB 2: PLAYGROUND & MODELS -->
+  <!-- TAB 2: PROXY POOL -->
+  <section class="pane" id="pane-proxy">
+    <div class="play-grid">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">代理池配置（支持手动 / 自动 / 混合模式）</h2>
+          <span class="tag" id="proxySourceTag">未启用</span>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px">
+          <div class="field" style="margin-bottom:0">
+            <label for="proxyMode">运行模式</label>
+            <select id="proxyMode" onchange="updateProxyModeHints()">
+              <option value="manual">手动模式 (manual · 仅本地列表)</option>
+              <option value="auto">自动模式 (auto · 自动拉取代理池服务)</option>
+              <option value="hybrid">混合模式 (hybrid · 手动 + 自动动态补充)</option>
+            </select>
+          </div>
+          <div class="field" style="margin-bottom:0">
+            <label for="proxyHybridPolicy">混合模式优先级</label>
+            <select id="proxyHybridPolicy">
+              <option value="manual_first">手动优先（手动冷却/耗尽后切自动池）</option>
+              <option value="merge">混合池（手动与自动共同参与调度）</option>
+            </select>
+          </div>
+          <div class="field" style="margin-bottom:0">
+            <label for="proxyStrategy">调度策略</label>
+            <select id="proxyStrategy">
+              <option value="adaptive">自适应评分 (adaptive · 优先快稳节点)</option>
+              <option value="round_robin">严格轮询 (round_robin · 均衡分散单 IP)</option>
+              <option value="sticky">账号粘性 (sticky · 按账号固定)</option>
+            </select>
+          </div>
+          <div class="field" style="margin-bottom:0">
+            <label for="proxyProtocol">默认协议（省略协议头时生效）</label>
+            <select id="proxyProtocol">
+              <option value="http">HTTP (http://)</option>
+              <option value="socks5">SOCKS5 远程解析 (socks5h://)</option>
+              <option value="https">HTTPS (https://)</option>
+              <option value="socks4">SOCKS4 (socks4://)</option>
+            </select>
+          </div>
+          <div class="field" style="margin-bottom:0">
+            <label for="proxyCooldown">失败冷却时间（秒）</label>
+            <input id="proxyCooldown" type="number" min="5" max="86400" value="60">
+          </div>
+          <div class="field" style="margin-bottom:0">
+            <label for="proxyRefreshSec">自动源刷新周期（秒）</label>
+            <input id="proxyRefreshSec" type="number" min="30" max="86400" value="300">
+          </div>
+        </div>
+        <div class="field" style="margin-bottom:12px">
+          <label for="proxySourceUrl">自动抓取订阅源 URL（对接 <code>open-proxy-pool</code> 或任意文本/JSON 代理列表）</label>
+          <input id="proxySourceUrl" type="text" placeholder="例如 http://127.0.0.1:8088/proxies.txt?target=justsimple&amp;limit=60">
+        </div>
+        <div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin-bottom:14px">
+          <label style="display:inline-flex;align-items:center;gap:7px;font-size:13px;cursor:pointer">
+            <input type="checkbox" id="proxyEnabled"> 启用代理池
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:7px;font-size:13px;cursor:pointer">
+            <input type="checkbox" id="proxyAllowDirect" checked> 无可用代理时回退直连
+          </label>
+          <span style="flex:1"></span>
+          <button class="primary" onclick="saveProxyConfig()">保存配置</button>
+        </div>
+        <div class="field">
+          <label for="proxyListInput">手动代理列表（保存至 <code>data/proxies.txt</code>，不会回显已保存密码）</label>
+          <textarea id="proxyListInput" style="min-height:150px" placeholder="# 每行一条，支持以下格式：&#10;ip:port:user:pass&#10;user:pass@ip:port&#10;http://user:pass@ip:port&#10;socks5://user:pass@ip:port&#10;ip:port"></textarea>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <span style="font-size:12px;color:var(--muted)" id="proxyModeHint">手动模式仅使用本地代理列表；自动/混合模式会周期拉取远程订阅源并在失败时自动重选。</span>
+          <div style="display:flex;gap:8px">
+            <button onclick="saveProxyList(false)">保存列表</button>
+            <button class="primary" onclick="saveProxyList(true)">保存并启用</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">代理节点状态（已脱敏）</h2>
+          <div style="display:flex;gap:6px">
+            <button class="sm" id="btnTestProxies" onclick="testAllProxies()">检测连通性</button>
+            <button class="sm ghost" onclick="refreshProxy()">刷新</button>
+          </div>
+        </div>
+        <div id="proxyErrorNote" class="notice" style="display:none;background:rgba(244,63,94,.08);border-color:rgba(244,63,94,.3);color:#fda4af"></div>
+        <div class="panel">
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>节点 / 来源</th>
+                  <th>状态</th>
+                  <th>评分 / 延迟</th>
+                  <th>单 IP 额度</th>
+                  <th>命中 / 成功 / 失败</th>
+                </tr>
+              </thead>
+              <tbody id="proxyRows">
+                <tr><td colspan="5" class="empty-state">暂无代理节点，请配置手动列表或自动抓取源</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: PLAYGROUND & MODELS -->
   <section class="pane" id="pane-playground">
     <div class="play-grid">
       <div class="card">
@@ -544,6 +653,8 @@ const state = {
   overview: null,
   accounts: [],
   models: [],
+  proxyInfo: null,
+  proxyFormDirty: false,
   activeTab: 'pool',
   statusFilter: 'all',
   selected: new Set(),
@@ -629,6 +740,7 @@ function switchTab(tab) {
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
   document.querySelectorAll('.pane').forEach(p => p.classList.toggle('active', p.id === 'pane-' + tab));
   if (tab === 'playground' && !state.models.length) loadModels();
+  if (tab === 'proxy') loadProxyInfo(true);
 }
 
 function setStatusFilter(s) {
@@ -705,7 +817,11 @@ function renderOverview() {
     $('kpiExpiry').textContent = '正常';
     $('kpiExpiry').style.color = 'var(--text)';
   }
-  $('kpiProxySub').textContent = o.proxy && o.proxy.enabled ? `代理 ${o.proxy.ready}/${o.proxy.total}` : '直连模式（代理已关）';
+  const px = o.proxy || {};
+  const modeLabel = px.mode === 'auto' ? '自动' : (px.mode === 'hybrid' ? '混合' : '手动');
+  const stratLabel = px.strategy === 'adaptive' ? '自适应' : (px.strategy === 'sticky' ? '粘性' : '轮询');
+  $('kpiProxySub').textContent = px.enabled ? `代理 ${px.ready}/${px.total} (${modeLabel}·${stratLabel})` : '直连模式（代理已关）';
+  $('cntProxy').textContent = px.enabled ? `${px.ready}/${px.total}` : '关';
   $('turnstileNotice').style.display = o.turnstile && (o.turnstile.enabled === false || o.turnstile.manual_fallback) ? 'block' : 'none';
   const pendingCount = (o.jobs || []).reduce((acc, j) => acc + ((j.pending_captchas || []).length), 0);
   $('cntJobs').textContent = pendingCount > 0 ? `${(o.jobs || []).length} · 待验证 ${pendingCount}` : String((o.jobs || []).length);
@@ -962,6 +1078,7 @@ async function loadAll(manual = false) {
     renderOverview();
     renderAccounts();
     renderJobs();
+    if (state.activeTab === 'proxy') loadProxyInfo(false);
     $('lastSyncText').textContent = '上次同步 ' + new Date().toLocaleTimeString();
     if (!state.models.length) loadModels();
     if (manual) toast('状态已刷新', 'info');
@@ -1104,11 +1221,130 @@ async function importCookies() {
   } catch (e) { toast('导入失败: ' + e.message, 'err'); }
 }
 
+function updateProxyModeHints() {
+  const mode = $('proxyMode').value;
+  $('proxyHybridPolicy').disabled = mode !== 'hybrid';
+  $('proxySourceUrl').disabled = mode === 'manual';
+  $('proxyRefreshSec').disabled = mode === 'manual';
+  const hints = {
+    manual: '手动模式：仅使用 data/proxies.txt 与 PROXY_POOL_LIST，不拉取远程代理源。',
+    auto: '自动模式：周期从订阅源（如 open-proxy-pool）动态拉取可用代理并自动重选。',
+    hybrid: '混合模式：同时保留手动代理列表与自动抓取代理池，支持手动优先或合并调度。',
+  };
+  $('proxyModeHint').textContent = hints[mode] || hints.manual;
+}
+
+function renderProxyPanel(syncForm = false) {
+  const info = state.proxyInfo;
+  if (!info) return;
+  const st = info.status || {};
+  const nodes = info.nodes || [];
+  const modeMap = { manual: '手动', auto: '自动', hybrid: '混合' };
+  const mText = modeMap[st.mode] || st.mode || '手动';
+  const breakdown = st.mode === 'hybrid' ? ` · 手动 ${st.manual_ready || 0}/${st.manual_total || 0} + 自动 ${st.auto_ready || 0}/${st.auto_total || 0}` : '';
+  $('proxySourceTag').textContent = st.enabled ? `${mText} · ${st.ready}/${st.total}${breakdown} · ${st.strategy || 'round_robin'}` : '已关闭';
+  $('proxySourceTag').className = st.enabled ? 'tag otp' : 'tag';
+  if (syncForm) {
+    $('proxyEnabled').checked = Boolean(st.enabled);
+    $('proxyAllowDirect').checked = st.allow_direct !== false;
+    $('proxyMode').value = st.mode || 'manual';
+    $('proxyHybridPolicy').value = st.hybrid_policy || 'manual_first';
+    $('proxyStrategy').value = st.strategy || 'round_robin';
+    $('proxyProtocol').value = st.protocol || 'http';
+    $('proxyCooldown').value = st.cooldown_seconds || 60;
+    $('proxyRefreshSec').value = st.refresh_seconds || 300;
+    $('proxySourceUrl').value = st.source_url || '';
+    updateProxyModeHints();
+  }
+  if (st.error) {
+    $('proxyErrorNote').textContent = '代理池提示：' + st.error;
+    $('proxyErrorNote').style.display = 'block';
+  } else {
+    $('proxyErrorNote').style.display = 'none';
+  }
+  if (!nodes.length) {
+    $('proxyRows').innerHTML = '<tr><td colspan="5" class="empty-state">暂无代理节点，请配置手动列表或自动抓取源</td></tr>';
+    return;
+  }
+  $('proxyRows').innerHTML = nodes.map(n => `<tr>
+    <td>
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+        <span class="tag ${n.origin === 'auto' ? 'guest' : 'reg'}">${n.origin === 'auto' ? '自动' : '手动'}</span>
+        <span class="mono" style="font-size:12px">${esc(n.proxy)}</span>
+      </div>
+      ${n.last_error ? `<div class="err-line" style="max-width:250px" title="${esc(n.last_error)}">${esc(n.last_error)}</div>` : ''}
+    </td>
+    <td><span class="status-badge ${n.ready ? 'ok' : 'warn'}"><span class="dot ${n.ready ? 'ok' : 'warn'}"></span>${n.ready ? '就绪' : `冷却 ${n.cooldown_remaining}s`}</span></td>
+    <td class="num" style="color:var(--text-2)">
+      <div>${n.score == null ? '-' : n.score + ' 分'}</div>
+      <div style="font-size:11px;color:var(--muted)">${n.latency_ms == null ? '-' : n.latency_ms + ' ms'}</div>
+    </td>
+    <td class="num" style="color:var(--text-2)">${n.ip_remaining == null ? '-' : `${n.ip_remaining}/${n.ip_limit ?? '-'}`}</td>
+    <td class="num" style="font-size:12px">${n.hits || 0} / <span style="color:#4ade80">${n.ok || 0}</span> / <span style="color:${n.fails ? '#fb7185' : 'var(--muted)'}">${n.fails || 0}</span></td>
+  </tr>`).join('');
+}
+
+async function loadProxyInfo(syncForm = false) {
+  try {
+    state.proxyInfo = await api('/proxy');
+    renderProxyPanel(syncForm);
+  } catch (e) {
+    if (e.status !== 401) toast('代理信息加载失败: ' + e.message, 'err');
+  }
+}
+
+async function saveProxyConfig() {
+  try {
+    const body = {
+      enabled: $('proxyEnabled').checked,
+      mode: $('proxyMode').value,
+      hybrid_policy: $('proxyHybridPolicy').value,
+      strategy: $('proxyStrategy').value,
+      protocol: $('proxyProtocol').value,
+      allow_direct: $('proxyAllowDirect').checked,
+      cooldown_seconds: Math.max(5, Number($('proxyCooldown').value) || 60),
+      refresh_seconds: Math.max(30, Number($('proxyRefreshSec').value) || 300),
+      source_url: $('proxySourceUrl').value.trim(),
+    };
+    state.proxyInfo = await api('/proxy/config', { method: 'PUT', body: JSON.stringify(body) });
+    renderProxyPanel(true);
+    toast('代理池配置已保存并生效', 'ok');
+    await loadAll();
+  } catch (e) { toast('保存配置失败: ' + e.message, 'err'); }
+}
+
+async function saveProxyList(enableNow) {
+  const text = $('proxyListInput').value;
+  try {
+    const res = await api('/proxy/list', { method: 'POST', body: JSON.stringify({ text, enable: enableNow ? true : null }) });
+    state.proxyInfo = { status: res.status, nodes: res.nodes };
+    $('proxyListInput').value = '';
+    renderProxyPanel(true);
+    toast(`已保存 ${res.saved} 条代理${res.invalid_count ? `（忽略 ${res.invalid_count} 条无效格式）` : ''}`, 'ok');
+    await loadAll();
+  } catch (e) { toast('保存代理列表失败: ' + e.message, 'err'); }
+}
+
+async function testAllProxies() {
+  const btn = $('btnTestProxies');
+  btn.disabled = true; btn.textContent = '检测中...';
+  try {
+    const res = await api('/proxy/test', { method: 'POST' });
+    state.proxyInfo = { status: res.status, nodes: res.nodes };
+    renderProxyPanel(false);
+    const okCnt = (res.results || []).filter(x => x.ok).length;
+    toast(`代理检测完成：${okCnt}/${(res.results || []).length} 可用`, okCnt > 0 ? 'ok' : 'err');
+    await loadAll();
+  } catch (e) { toast('检测失败: ' + e.message, 'err'); }
+  finally { btn.disabled = false; btn.textContent = '检测连通性'; }
+}
+
 async function refreshProxy() {
   try {
     await api('/proxy/refresh', { method: 'POST' });
     toast('代理池已刷新', 'ok');
     await loadAll();
+    if (state.activeTab === 'proxy') await loadProxyInfo(true);
   } catch (e) { toast('刷新代理失败: ' + e.message, 'err'); }
 }
 

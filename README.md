@@ -48,7 +48,7 @@ PYPASSER_URL=http://127.0.0.1:5073/
 PYPASSER_PATH=C:\Users\Administrator\PycharmProjects\PyPasser
 ```
 
-正常启动 `justsimplechat2api` 时也会从上述目录自动拉起 PyPasser；`start.bat` 适合独立运行和调试。
+程序不会自动拉起本地 PyPasser / Turnstile 求解器进程，需自行通过 `start.bat` 启动；未检测到运行中的本地或远程求解器时，注册流程会自动暂停并交由用户在管理台手动提交人机验证 token。
 
 打开 `http://127.0.0.1:8000/admin/dashboard`。API 地址为 `POST /v1/chat/completions`，模型列表为 `GET /v1/models`。
 
@@ -56,15 +56,18 @@ PYPASSER_PATH=C:\Users\Administrator\PycharmProjects\PyPasser
 
 ## 行为
 
-- 启动时自动拉起本机 PyPasser Turnstile 服务（`127.0.0.1:5073`），优先尝试 PyPasser；失败后继续尝试原 5072 Solver 和配置的远程 Solver。
+- 程序不会自动拉起本机 Turnstile Solver 进程；如已手动运行本地 PyPasser（`127.0.0.1:5073`）、原 5072 Solver 或配置了远程 `TURNSTILE_SOLVER_URL` 则自动调用，否则在注册任务中暂停并把人机验证环节交由用户手动完成。
 - 正式注册从 `OUTLOOK_ACCOUNT_FILE` 读取 `邮箱----密码----client_id----refresh_token`，通过 OAuth2 + IMAP（失败时使用 Outlook REST）读取 Clerk 验证码；仅在注册成功、邮箱已被注册或邮箱本身不可用（OAuth/IMAP 鉴权失效）时才写入 `data/outlook_used.json`，其它失败会自动释放邮箱回到号池。
 - 注册请求通过 `email_mode=outlook` 或 `email_mode=worker` 切换邮箱来源；默认值由 `REGISTER_EMAIL_MODE` 控制。
 - Clerk 正式账号在注册完成及探活/聊天时会自动完成 `choose-organization` 组织激活，并通过 `__client` 自动签发与按需续期 60 秒有效期的 `__session` JWT；后台保活同时追踪 7 天会话到期时间，到期前 6 小时或会话失效时会自动使用邮箱密码 + Outlook OAuth 验证码重登续期（无需 Turnstile）。
 - `GET /v1/models` 会动态拉取并缓存上游 `justsimple.chat/api/models` 当前可用的免费模型列表，上游不可达时回退到内置默认列表。
-- 程序会自动拉起 PyPasser；原 5072 Solver 仍需手动运行。未检测到任何可用求解器时，注册任务会暂停并在控制台等待用户手动提交 token。
 
-- `GET /api/rate-limit/check` 用于探活、配额同步和周期保活；额度为 0 的账号不会参与调度。
-- `PROXY_POOL_ENABLED=false` 为默认值。开启后才拉取代理，并按账号维持粘性绑定；不可用代理会冷却并轮换。
+- `GET /api/rate-limit/check` 用于探活、配额同步和周期保活；额度为 0 的账号不会参与调度。后台保活采用单并发平滑分散调度（按 `KEEP_ALIVE_MINUTES / 账号数` 均摊，复用底层 TCP/TLS/DNS 连接池，避免集中大批量探活触发 DNS 限流），瞬态网络/DNS 报错会自动退避重试且单次抖动不误杀健康账号。
+- `PROXY_POOL_ENABLED=false` 为默认值。代理池支持 **三种模式**（可在 `.env` 或管理台「代理池」页热切换）：
+  - `manual`（手动模式）：仅使用 `PROXY_POOL_FILE`（默认 `data/proxies.txt`，已被 git 忽略）与 `PROXY_POOL_LIST`，适合自备独享/付费代理；每行支持 `ip:port:user:pass`、`user:pass@ip:port`、`http://...`、`socks5://...`、`ip:port`。
+  - `auto`（自动模式）：对接独立的开源代理池服务（如 [open-proxy-pool](https://github.com/avilliai/open-proxy-pool) 的 `/proxies.txt?target=justsimple&limit=60`），后台按 `PROXY_POOL_REFRESH_SECONDS` 自动拉取最新健康节点，低水位时提前触发刷新，并自动回传使用结果至 `/api/v1/feedback`。
+  - `hybrid`（混合模式）：同时启用手动代理列表与自动抓取代理池，支持 `manual_first`（优先使用手动节点，冷却或满额后自动切到免费池补位）与 `merge`（混合打分调度）。
+- 调度策略支持 `adaptive`（基于成功率、延迟与来源权重动态选优）、`round_robin`（严格轮询分散单 IP 限额）和 `sticky`（按账号粘性绑定）；对话流尚未输出首包前如遇代理超时/断连或单 IP 429，会自动剔除故障代理并无感切换其他代理重试，管理台与接口响应均对代理认证信息脱敏。
 - 聊天和伪函数调用均按 `CHAT_MAX_RETRIES` 重试，使用指数退避和 10% 抖动。函数参数缺失也会重新生成。
 - dashboard 支持正式/Guest 注册任务、Cookie 导入、单账号探活、启停、删除、注册任务状态和代理池刷新。
 

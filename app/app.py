@@ -5,6 +5,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import app.config  # noqa: F401 - ensure .env is loaded first
 from app.accounts import AccountManager
+from app.http_pool import close_shared_transport
 from app.register import RegistrationManager
 from app.proxy_pool import pool
 from app.turnstile import solver
@@ -27,13 +28,16 @@ async def lifespan(app):
     if pool.config.enabled: await pool.refresh()
     if solver.pypasser_enabled and not os.getenv("PYTEST_CURRENT_TEST"): await solver.start_pypasser()
     keep=asyncio.create_task(accounts.keep_alive())
+    proxy_keep=asyncio.create_task(pool.keep_alive())
     solver_keep=asyncio.create_task(solver.keep_alive()) if solver.enabled else None
     yield
     keep.cancel()
+    proxy_keep.cancel()
     if solver_keep: solver_keep.cancel()
-    tasks=[t for t in (keep,solver_keep) if t is not None]
+    tasks=[t for t in (keep,proxy_keep,solver_keep) if t is not None]
     await asyncio.gather(*tasks,return_exceptions=True)
     await solver.stop_pypasser()
+    await close_shared_transport()
 
 def create_app():
     logging.basicConfig(level=getattr(logging,os.getenv("LOG_LEVEL","INFO").upper(),logging.INFO),format="%(asctime)s %(levelname)s %(name)s %(message)s")

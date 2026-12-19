@@ -6,6 +6,7 @@ import uuid
 import httpx
 
 from app.clerk import ClerkAuthError, clerk_sessions, has_clerk_client
+from app.http_pool import client_transport_kwargs
 from app.proxy_pool import pool
 
 logger = logging.getLogger(__name__)
@@ -105,106 +106,139 @@ async def fetch_available_models(force: bool = False) -> list[str]:
 
 
 async def stream(account, messages, model):
-    proxy = await pool.get(account["id"])
     is_clerk = has_clerk_client(account.get("cookie", ""))
     max_auth_tries = 2 if is_clerk else 1
+    max_proxy_tries = 3 if pool.config.enabled else 1
+    tried_proxies: set[str] = set()
+    last_exc: Exception | None = None
 
-    for auth_try in range(max_auth_tries):
-        try:
-            cookie_header, _ = await clerk_sessions.get_cookie(
-                account,
-                proxy=proxy,
-                force_refresh=(auth_try > 0),
-                allow_relogin=False,
-            )
-        except ClerkAuthError as exc:
-            clerk_sessions.invalidate(account["id"])
-            account["alive"] = False
-            raise UpstreamAuthError(str(exc), status_code=401) from exc
-        except Exception:
-            await pool.fail(account["id"], proxy)
-            raise
+    for proxy_try in range(max_proxy_tries):
+        proxy = await pool.get(account["id"], exclude=tried_proxies)
+        if proxy:
+            tried_proxies.add(proxy)
+        reselect_proxy = False
 
-        chat_id = str(uuid.uuid4())
-        payload = {
-            "id": chat_id,
-            "message": to_ui_message(messages),
-            "selectedChatModel": model,
-            "modelParameters": {},
-            "autoRouterEnabled": False,
-            "connectorsEnabled": True,
-            "clientTimezone": "Asia/Shanghai",
-        }
-        headers = {
-            "accept": "text/event-stream",
-            "content-type": "application/json",
-            "origin": "https://justsimple.chat",
-            "referer": "https://justsimple.chat/chat",
-            "cookie": cookie_header,
-            "user-agent": UA,
-        }
+        for auth_try in range(max_auth_tries):
+            try:
+                cookie_header, _ = await clerk_sessions.get_cookie(
+                    account,
+                    proxy=proxy,
+                    force_refresh=(auth_try > 0),
+                    allow_relogin=False,
+                )
+            except ClerkAuthError as exc:
+                clerk_sessions.invalidate(account["id"])
+                account["alive"] = False
+                raise UpstreamAuthError(str(exc), status_code=401) from exc
+            except Exception as exc:
+                last_exc = exc
+                await pool.fail(account["id"], proxy, reason=str(exc))
+                if proxy and proxy_try + 1 < max_proxy_tries:
+                    reselect_proxy = True
+                    break
+                raise
 
-        try:
-            async with httpx.AsyncClient(
-                proxy=proxy,
-                timeout=httpx.Timeout(600, connect=20),
-                trust_env=False,
-            ) as c:
-                async with c.stream(
-                    "POST",
-                    "https://justsimple.chat/api/chat",
-                    headers=headers,
-                    json=payload,
-                ) as r:
-                    if r.status_code != 200:
-                        body = (await r.aread()).decode(errors="replace")[:500]
-                        if r.status_code == 401:
-                            clerk_sessions.invalidate(account["id"])
-                            if auth_try + 1 < max_auth_tries:
+            chat_id = str(uuid.uuid4())
+            payload = {
+                "id": chat_id,
+                "message": to_ui_message(messages),
+                "selectedChatModel": model,
+                "modelParameters": {},
+                "autoRouterEnabled": False,
+                "connectorsEnabled": True,
+                "clientTimezone": "Asia/Shanghai",
+            }
+            headers = {
+                "accept": "text/event-stream",
+                "content-type": "application/json",
+                "origin": "https://justsimple.chat",
+                "referer": "https://justsimple.chat/chat",
+                "cookie": cookie_header,
+                "user-agent": UA,
+            }
+
+            started = time.perf_counter()
+            got = False
+            try:
+                async with httpx.AsyncClient(
+                    **client_transport_kwargs(proxy),
+                    timeout=httpx.Timeout(600, connect=20),
+                    trust_env=False,
+                ) as c:
+                    async with c.stream(
+                        "POST",
+                        "https://justsimple.chat/api/chat",
+                        headers=headers,
+                        json=payload,
+                    ) as r:
+                        if r.status_code != 200:
+                            body = (await r.aread()).decode(errors="replace")[:500]
+                            if r.status_code == 401:
+                                clerk_sessions.invalidate(account["id"])
+                                if auth_try + 1 < max_auth_tries:
+                                    continue
+                                account["alive"] = False
+                                raise UpstreamAuthError(f"upstream HTTP 401: {body}", status_code=401)
+                            if r.status_code == 429:
+                                lowered_body = body.lower()
+                                if proxy and any(k in lowered_body for k in ("ip", "guestip", "too many requests from")):
+                                    await pool.fail(account["id"], proxy, cooldown=1800, reason=f"HTTP 429 IP limit: {body[:120]}")
+                                    if proxy_try + 1 < max_proxy_tries:
+                                        last_exc = UpstreamRateLimitError(f"upstream HTTP 429: {body}", status_code=429)
+                                        reselect_proxy = True
+                                        break
+                                else:
+                                    account["remaining"] = 0
+                                raise UpstreamRateLimitError(f"upstream HTTP 429: {body}", status_code=429)
+                            if r.status_code in (400, 403, 404, 422):
+                                raise UpstreamForbiddenError(f"upstream HTTP {r.status_code}: {body}", status_code=r.status_code)
+                            raise UpstreamError(f"upstream HTTP {r.status_code}: {body}", status_code=r.status_code)
+
+                        async for line in r.aiter_lines():
+                            if not line.startswith("data:"):
                                 continue
-                            account["alive"] = False
-                            raise UpstreamAuthError(f"upstream HTTP 401: {body}", status_code=401)
-                        if r.status_code == 429:
-                            account["remaining"] = 0
-                            raise UpstreamRateLimitError(f"upstream HTTP 429: {body}", status_code=429)
-                        if r.status_code in (400, 403, 404, 422):
-                            raise UpstreamForbiddenError(f"upstream HTTP {r.status_code}: {body}", status_code=r.status_code)
-                        raise UpstreamError(f"upstream HTTP {r.status_code}: {body}", status_code=r.status_code)
+                            raw = line[5:].strip()
+                            if not raw or raw == "[DONE]":
+                                continue
+                            try:
+                                event = json.loads(raw)
+                            except ValueError:
+                                continue
+                            if not isinstance(event, dict):
+                                continue
+                            etype = event.get("type")
+                            if etype == "text-delta" and isinstance(event.get("delta"), str):
+                                delta = event["delta"]
+                                if delta:
+                                    got = True
+                                    yield delta
+                            elif etype == "error":
+                                err_text = event.get("errorText") or "upstream stream error"
+                                lowered = err_text.lower()
+                                if any(k in lowered for k in ("rate limit", "daily limit", "quota", "limit reached")):
+                                    account["remaining"] = 0
+                                    raise UpstreamRateLimitError(err_text, status_code=429)
+                                raise UpstreamError(err_text)
 
-                    got = False
-                    async for line in r.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        raw = line[5:].strip()
-                        if not raw or raw == "[DONE]":
-                            continue
-                        try:
-                            event = json.loads(raw)
-                        except ValueError:
-                            continue
-                        if not isinstance(event, dict):
-                            continue
-                        etype = event.get("type")
-                        if etype == "text-delta" and isinstance(event.get("delta"), str):
-                            delta = event["delta"]
-                            if delta:
-                                got = True
-                                yield delta
-                        elif etype == "error":
-                            err_text = event.get("errorText") or "upstream stream error"
-                            lowered = err_text.lower()
-                            if any(k in lowered for k in ("rate limit", "daily limit", "quota", "limit reached")):
-                                account["remaining"] = 0
-                                raise UpstreamRateLimitError(err_text, status_code=429)
-                            raise UpstreamError(err_text)
+                        if not got:
+                            raise UpstreamError("upstream returned no text")
+                        await pool.succeed(proxy, latency_ms=round((time.perf_counter() - started) * 1000))
+                        if isinstance(account.get("remaining"), int) and account["remaining"] > 0:
+                            account["remaining"] -= 1
+                        return
+            except (UpstreamAuthError, UpstreamRateLimitError, UpstreamForbiddenError):
+                raise
+            except Exception as exc:
+                last_exc = exc
+                await pool.fail(account["id"], proxy, reason=str(exc))
+                if not got and proxy and proxy_try + 1 < max_proxy_tries:
+                    logger.warning("proxy %s failed before stream started (%s); reselecting another proxy", proxy_try + 1, exc)
+                    reselect_proxy = True
+                    break
+                raise
 
-                    if not got:
-                        raise UpstreamError("upstream returned no text")
-                    if isinstance(account.get("remaining"), int) and account["remaining"] > 0:
-                        account["remaining"] -= 1
-                    return
-        except (UpstreamAuthError, UpstreamRateLimitError, UpstreamForbiddenError):
-            raise
-        except Exception:
-            await pool.fail(account["id"], proxy)
-            raise
+        if not reselect_proxy:
+            break
+
+    if last_exc is not None:
+        raise last_exc

@@ -4,6 +4,7 @@ import time
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
+from app.clerk import clerk_sessions
 from app.outlook import outlook_pool
 from app.proxy_pool import pool
 from app.turnstile import solver
@@ -35,6 +36,22 @@ class BulkToggleBody(BaseModel):
 class ChatTestBody(BaseModel):
     model:str="google/gemini-3.5-flash-lite"
     prompt:str=Field(min_length=1,max_length=4000)
+
+class ProxyConfigBody(BaseModel):
+    enabled:bool|None=None
+    mode:str|None=None
+    hybrid_policy:str|None=None
+    strategy:str|None=None
+    protocol:str|None=None
+    allow_direct:bool|None=None
+    cooldown_seconds:float|None=Field(default=None,ge=5,le=86400)
+    refresh_seconds:float|None=Field(default=None,ge=30,le=86400)
+    source_url:str|None=None
+    feedback_url:str|None=None
+
+class ProxyListBody(BaseModel):
+    text:str
+    enable:bool|None=None
 
 def state(request:Request): return request.app.state
 
@@ -185,6 +202,50 @@ async def submit_captcha(job_id:str,body:CaptchaSubmitBody,s=Depends(state)):
         raise HTTPException(404,str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400,str(exc)) from exc
+
+@router.get("/proxy")
+async def proxy_info():
+    await pool.refresh()
+    return {"status":pool.status(),"nodes":pool.nodes()}
+
+@router.put("/proxy/config")
+async def proxy_update_config(body:ProxyConfigBody):
+    try:
+        status=await pool.update_config(
+            enabled=body.enabled,
+            mode=body.mode,
+            hybrid_policy=body.hybrid_policy,
+            strategy=body.strategy,
+            protocol=body.protocol,
+            allow_direct=body.allow_direct,
+            cooldown_seconds=body.cooldown_seconds,
+            refresh_seconds=body.refresh_seconds,
+            source_url=body.source_url,
+            feedback_url=body.feedback_url,
+        )
+    except ValueError as exc:
+        raise HTTPException(400,str(exc)) from exc
+    return {"status":status,"nodes":pool.nodes()}
+
+@router.post("/proxy/list")
+async def proxy_save_list(body:ProxyListBody):
+    if body.enable is not None:
+        await pool.update_config(enabled=body.enable)
+    result=await pool.save_custom_list(body.text)
+    return {**result,"nodes":pool.nodes()}
+
+@router.post("/proxy/test")
+async def proxy_test(s=Depends(state)):
+    cookie_header=""
+    probe_acc=next((x for x in s.accounts.items if x.get("enabled",True) and x.get("alive",True) and x.get("kind")=="registered"),None)
+    if probe_acc:
+        try:
+            proxy=await pool.get(probe_acc["id"])
+            cookie_header,_=await clerk_sessions.get_cookie(probe_acc,proxy=proxy,allow_relogin=False)
+        except Exception:
+            cookie_header=""
+    results=await pool.test_all(cookie_header=cookie_header)
+    return {"results":results,"status":pool.status(),"nodes":pool.nodes()}
 
 @router.post("/proxy/refresh")
 async def proxy_refresh():
