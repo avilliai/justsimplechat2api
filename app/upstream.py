@@ -108,7 +108,7 @@ async def fetch_available_models(force: bool = False) -> list[str]:
 async def stream(account, messages, model):
     is_clerk = has_clerk_client(account.get("cookie", ""))
     max_auth_tries = 2 if is_clerk else 1
-    max_proxy_tries = 3 if pool.config.enabled else 1
+    max_proxy_tries = 5 if pool.config.enabled else 1
     tried_proxies: set[str] = set()
     last_exc: Exception | None = None
 

@@ -630,12 +630,13 @@ class ProxyPool:
         await self.refresh(force=True)
         return self.status()
 
-    async def test_all(self, concurrency: int = 10, cookie_header: str = "") -> list[dict[str, Any]]:
+    async def test_all(self, concurrency: int | None = None, cookie_header: str = "") -> list[dict[str, Any]]:
         await self.refresh(force=True)
         targets = list(self.proxies)
         if not targets:
             return []
-        sem = asyncio.Semaphore(max(1, concurrency))
+        eff_conc = concurrency if concurrency is not None else min(40, max(10, len(targets) // 3))
+        sem = asyncio.Semaphore(max(1, eff_conc))
         authenticated = bool(cookie_header)
 
         async def _probe(proxy_url: str) -> dict[str, Any]:

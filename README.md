@@ -65,7 +65,7 @@ PYPASSER_PATH=C:\Users\Administrator\PycharmProjects\PyPasser
 - `GET /api/rate-limit/check` 用于探活、配额同步和周期保活；额度为 0 的账号不会参与调度。后台保活采用单并发平滑分散调度（按 `KEEP_ALIVE_MINUTES / 账号数` 均摊，复用底层 TCP/TLS/DNS 连接池，避免集中大批量探活触发 DNS 限流），瞬态网络/DNS 报错会自动退避重试且单次抖动不误杀健康账号。
 - `PROXY_POOL_ENABLED=false` 为默认值。代理池支持 **三种模式**（可在 `.env` 或管理台「代理池」页热切换）：
   - `manual`（手动模式）：仅使用 `PROXY_POOL_FILE`（默认 `data/proxies.txt`，已被 git 忽略）与 `PROXY_POOL_LIST`，适合自备独享/付费代理；每行支持 `ip:port:user:pass`、`user:pass@ip:port`、`http://...`、`socks5://...`、`ip:port`。
-  - `auto`（自动模式）：对接独立的开源代理池服务（如 [open-proxy-pool](https://github.com/avilliai/open-proxy-pool) 的 `/proxies.txt?target=justsimple&limit=60`），后台按 `PROXY_POOL_REFRESH_SECONDS` 自动拉取最新健康节点，低水位时提前触发刷新，并自动回传使用结果至 `/api/v1/feedback`。
+  - `auto`（自动模式）：对接独立的开源代理池服务（如 [open-proxy-pool](https://github.com/avilliai/open-proxy-pool) 的 `/proxies.txt?protocol=http,socks5&target=justsimple`，默认不限条数返回全部匹配存活代理），后台按 `PROXY_POOL_REFRESH_SECONDS` 自动拉取最新健康节点，低水位时提前触发刷新，并自动回传使用结果至 `/api/v1/feedback`。
   - `hybrid`（混合模式）：同时启用手动代理列表与自动抓取代理池，支持 `manual_first`（优先使用手动节点，冷却或满额后自动切到免费池补位）与 `merge`（混合打分调度）。
 - 调度策略支持 `adaptive`（基于成功率、延迟与来源权重动态选优）、`round_robin`（严格轮询分散单 IP 限额）和 `sticky`（按账号粘性绑定）；对话流尚未输出首包前如遇代理超时/断连或单 IP 429，会自动剔除故障代理并无感切换其他代理重试，管理台与接口响应均对代理认证信息脱敏。
 - 聊天和伪函数调用均按 `CHAT_MAX_RETRIES` 重试，使用指数退避和 10% 抖动。函数参数缺失也会重新生成。
