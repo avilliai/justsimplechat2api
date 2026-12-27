@@ -98,7 +98,7 @@ class AccountManager:
         await self.save()
         return account
 
-    async def select(self):
+    async def select(self, prefer_registered: bool = False):
         usable = [
             x
             for x in self.items
@@ -108,6 +108,10 @@ class AccountManager:
         ]
         if not usable:
             raise RuntimeError("no active justsimple.chat account; register or import one in dashboard")
+        if prefer_registered:
+            registered = [x for x in usable if x.get("kind") == "registered"]
+            if registered:
+                usable = registered
         item = usable[self.cursor % len(usable)]
         self.cursor += 1
         return item

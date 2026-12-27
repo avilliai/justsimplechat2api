@@ -7,6 +7,7 @@ import httpx
 
 from app.clerk import ClerkAuthError, clerk_sessions, has_clerk_client
 from app.http_pool import client_transport_kwargs
+from app.media import ExtractedMedia, MediaUploadError, extract_media_from_content, uploader
 from app.proxy_pool import pool
 
 logger = logging.getLogger(__name__)
@@ -49,13 +50,21 @@ def content_text(content):
         return "\n".join(
             x.get("text", "")
             for x in content
-            if isinstance(x, dict) and x.get("type") == "text"
+            if isinstance(x, dict) and x.get("type") in ("text", "input_text")
         )
     return ""
 
 
-def to_ui_message(messages):
-    parts = []
+def collect_media(messages) -> list[ExtractedMedia]:
+    items: list[ExtractedMedia] = []
+    for m in messages or []:
+        items.extend(extract_media_from_content(m.get("content")))
+    return items
+
+
+def to_ui_message(messages, file_parts: list[dict] | None = None):
+    text_blocks = []
+    img_idx = 0
     for m in messages:
         role = m.get("role", "user")
         header = f"[{role}]"
@@ -72,16 +81,28 @@ def to_ui_message(messages):
         text = content_text(m.get("content"))
         if text:
             chunks.append(text)
+        media_in_msg = extract_media_from_content(m.get("content"))
+        for _ in media_in_msg:
+            img_idx += 1
+            chunks.append(f"[image #{img_idx} attached]")
         tool_calls = m.get("tool_calls")
         if tool_calls:
             chunks.append(f"[tool_calls]\n{json.dumps(tool_calls, ensure_ascii=False)}")
         if chunks:
-            parts.append(f"{header}\n" + "\n".join(chunks))
+            text_blocks.append(f"{header}\n" + "\n".join(chunks))
+
+    combined_text = "\n\n".join(text_blocks)
+    if not combined_text and file_parts:
+        combined_text = "[user]\nPlease analyze the attached image(s)."
+
+    ui_parts: list[dict] = [{"type": "text", "text": combined_text}]
+    if file_parts:
+        ui_parts.extend(file_parts)
 
     return {
         "id": str(uuid.uuid4()),
         "role": "user",
-        "parts": [{"type": "text", "text": "\n\n".join(parts)}],
+        "parts": ui_parts,
     }
 
 
@@ -109,6 +130,8 @@ async def stream(account, messages, model):
     is_clerk = has_clerk_client(account.get("cookie", ""))
     max_auth_tries = 2 if is_clerk else 1
     max_proxy_tries = 5 if pool.config.enabled else 1
+    media_items = collect_media(messages)
+    resolved_files: list[dict] | None = None
     tried_proxies: set[str] = set()
     last_exc: Exception | None = None
 
@@ -138,10 +161,21 @@ async def stream(account, messages, model):
                     break
                 raise
 
+            if media_items and resolved_files is None:
+                try:
+                    resolved_files = await uploader.resolve_many(
+                        media_items,
+                        cookie_header=cookie_header if is_clerk else "",
+                        proxy=proxy,
+                    )
+                except MediaUploadError as exc:
+                    retryable = exc.status_code >= 500
+                    raise UpstreamError(str(exc), status_code=exc.status_code, retryable=retryable) from exc
+
             chat_id = str(uuid.uuid4())
             payload = {
                 "id": chat_id,
-                "message": to_ui_message(messages),
+                "message": to_ui_message(messages, file_parts=resolved_files),
                 "selectedChatModel": model,
                 "modelParameters": {},
                 "autoRouterEnabled": False,

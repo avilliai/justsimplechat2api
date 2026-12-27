@@ -68,6 +68,7 @@ PYPASSER_PATH=C:\Users\Administrator\PycharmProjects\PyPasser
   - `auto`（自动模式）：对接独立的开源代理池服务（如 [open-proxy-pool](https://github.com/avilliai/open-proxy-pool) 的 `/proxies.txt?protocol=http,socks5&target=justsimple`，默认不限条数返回全部匹配存活代理），后台按 `PROXY_POOL_REFRESH_SECONDS` 自动拉取最新健康节点，低水位时提前触发刷新，并自动回传使用结果至 `/api/v1/feedback`。
   - `hybrid`（混合模式）：同时启用手动代理列表与自动抓取代理池，支持 `manual_first`（优先使用手动节点，冷却或满额后自动切到免费池补位）与 `merge`（混合打分调度）。
 - 调度策略支持 `adaptive`（基于成功率、延迟与来源权重动态选优）、`round_robin`（严格轮询分散单 IP 限额）和 `sticky`（按账号粘性绑定）；对话流尚未输出首包前如遇代理超时/断连或单 IP 429，会自动剔除故障代理并无感切换其他代理重试，管理台与接口响应均对代理认证信息脱敏。
+- 支持 **多模态图片上传与识图**：兼容 OpenAI `image_url`（base64 `data:image/...` 与 `https://`/`http://` 外链）、`input_image`、Anthropic `image` 与 `file` 消息段（支持 PNG/JPEG/WebP/GIF/PDF 及单轮多图、多轮对话去重缓存与 SSRF 防护）。由于上游 `/api/chat` 要求附件为 `https://` URL，程序按以下优先级自动解析：`https://` 外链直通 → 若配置了 `PUBLIC_BASE_URL=https://...` 则由本机 `/media/{token}` 短期自托管 → 尝试上游原生 `POST /api/files/upload`（带 5xx 自动熔断）→ 自动回退至短期匿名 HTTPS 图床（`envs.sh` / `qu.ax`）；同时管理台「在线反代实测」页支持选图或 `Ctrl+V` 粘贴图片直接测试识图。
 - 聊天和伪函数调用均按 `CHAT_MAX_RETRIES` 重试，使用指数退避和 10% 抖动。函数参数缺失也会重新生成。
 - dashboard 支持正式/Guest 注册任务、Cookie 导入、单账号探活、启停、删除、注册任务状态和代理池刷新。
 

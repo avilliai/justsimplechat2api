@@ -1,11 +1,12 @@
 from contextlib import asynccontextmanager
 import asyncio, logging, os
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 import app.config  # noqa: F401 - ensure .env is loaded first
 from app.accounts import AccountManager
 from app.http_pool import close_shared_transport
+from app.media import uploader
 from app.register import RegistrationManager
 from app.proxy_pool import pool
 from app.turnstile import solver
@@ -57,6 +58,13 @@ def create_app():
     async def models():
         ids=await fetch_available_models()
         return {"object":"list","data":[{"id":x,"object":"model","owned_by":"justsimple.chat"} for x in ids]}
+    @app.get("/media/{key}",include_in_schema=False)
+    async def serve_media(key:str):
+        entry=uploader.store.get(key)
+        if not entry:
+            raise HTTPException(404,"media not found or expired")
+        data,media_type=entry
+        return Response(content=data,media_type=media_type,headers={"Cache-Control":"private, max-age=300","X-Content-Type-Options":"nosniff"})
     @app.get("/health")
     async def health():
         solver_status=solver.status()

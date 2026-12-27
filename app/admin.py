@@ -36,6 +36,7 @@ class BulkToggleBody(BaseModel):
 class ChatTestBody(BaseModel):
     model:str="google/gemini-3.5-flash-lite"
     prompt:str=Field(min_length=1,max_length=4000)
+    image_data_url:str|None=None
 
 class ProxyConfigBody(BaseModel):
     enabled:bool|None=None
@@ -100,13 +101,21 @@ async def admin_models():
 @router.post("/chat/test")
 async def admin_chat_test(body:ChatTestBody,s=Depends(state)):
     started=time.perf_counter()
+    has_img=bool((body.image_data_url or "").strip())
     try:
-        account=await s.accounts.select()
+        account=await s.accounts.select(prefer_registered=has_img)
     except RuntimeError as exc:
         raise HTTPException(503,str(exc)) from exc
+    if has_img:
+        content=[
+            {"type":"text","text":body.prompt},
+            {"type":"image_url","image_url":{"url":body.image_data_url.strip()}},
+        ]
+    else:
+        content=body.prompt
     chunks=[]
     try:
-        async for delta in stream(account,[{"role":"user","content":body.prompt}],body.model):
+        async for delta in stream(account,[{"role":"user","content":content}],body.model):
             chunks.append(delta)
         account["last_error"]=""
         await s.accounts.save()

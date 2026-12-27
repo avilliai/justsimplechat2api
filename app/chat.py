@@ -1,6 +1,7 @@
 import asyncio, json, logging, os, random, time, uuid
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from app.media import has_media
 from app.models import ChatRequest
 from app.tools import check_truncation, parse, prompt, tool_response, tool_sse, validate
 from app.upstream import UpstreamError, stream
@@ -28,11 +29,11 @@ async def manager(request: Request): return request.app.state.accounts
 
 @router.post("/chat/completions")
 async def chat(req:ChatRequest,accounts=Depends(manager)):
-    base=[x.model_dump() for x in req.messages]; has_tools=bool(req.tools); original_tools=req.tools or []
+    base=[x.model_dump() for x in req.messages]; has_tools=bool(req.tools); original_tools=req.tools or []; needs_media=has_media(base)
     if not req.stream:
         last=RuntimeError("unknown error"); current_tools=original_tools
         for attempt in range(1,MAX+1):
-            try: account=await accounts.select()
+            try: account=await accounts.select(prefer_registered=needs_media)
             except RuntimeError as exc: return openai_error(503,str(exc),"service_unavailable","no_available_account")
             messages=injected(base,current_tools) if has_tools and current_tools else list(base)
             try:
@@ -64,7 +65,7 @@ async def chat(req:ChatRequest,accounts=Depends(manager)):
     if has_tools:
         last=RuntimeError("unknown error"); current_tools=original_tools; payload=None
         for attempt in range(1,MAX+1):
-            try: account=await accounts.select()
+            try: account=await accounts.select(prefer_registered=needs_media)
             except RuntimeError as exc: return openai_error(503,str(exc),"service_unavailable","no_available_account")
             messages=injected(base,current_tools)
             try:
@@ -99,7 +100,7 @@ async def chat(req:ChatRequest,accounts=Depends(manager)):
     # Streaming without tools: start upstream & get first chunk before committing HTTP 200 SSE
     last=RuntimeError("unknown error"); selected_account=None; active_gen=None; first_chunk=None
     for attempt in range(1,MAX+1):
-        try: account=await accounts.select()
+        try: account=await accounts.select(prefer_registered=needs_media)
         except RuntimeError as exc: return openai_error(503,str(exc),"service_unavailable","no_available_account")
         gen=stream(account,base,req.model)
         try:
