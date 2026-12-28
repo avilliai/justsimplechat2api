@@ -9,6 +9,7 @@ import httpx
 
 from app.http_pool import client_transport_kwargs
 from app.outlook import outlook_pool
+from app.worker_mail import worker_mail
 
 logger = logging.getLogger(__name__)
 
@@ -249,9 +250,17 @@ async def relogin_clerk_account(
             if not si_id:
                 raise ClerkAuthError(f"Clerk sign_ins missing id: {si_data}")
             mailbox = outlook_pool.find_by_address(email)
-            if mailbox is None:
-                raise ClerkAuthError(f"Clerk client trust requires email_code, but {email} is not in Outlook pool")
-            existing_ids = await outlook_pool.snapshot(mailbox)
+            worker_jwt: str | None = None
+            existing_ids: set[str] | None = None
+            if mailbox is not None:
+                existing_ids = await outlook_pool.snapshot(mailbox)
+            elif worker_mail.can_recover(email):
+                worker_jwt = await worker_mail.recover_jwt(email)
+                if not worker_jwt:
+                    raise ClerkAuthError(f"Clerk client trust requires email_code, and failed to recover Cloudflare mailbox for {email}")
+                existing_ids = await worker_mail.snapshot(worker_jwt)
+            else:
+                raise ClerkAuthError(f"Clerk client trust requires email_code, but {email} is neither in Outlook pool nor a recoverable Cloudflare domain")
             factors = si_resp.get("supported_second_factors") or []
             email_factor = next((f for f in factors if isinstance(f, dict) and f.get("strategy") == "email_code"), None)
             prep_data: dict[str, str] = {"strategy": "email_code"}
@@ -267,7 +276,11 @@ async def relogin_clerk_account(
             if not r_prep.is_success:
                 raise ClerkAuthError(f"Clerk prepare_second_factor HTTP {r_prep.status_code}: {r_prep.text[:400]}")
 
-            code = await outlook_pool.wait_code(mailbox, existing_ids)
+            if mailbox is not None:
+                code = await outlook_pool.wait_code(mailbox, existing_ids)
+            else:
+                assert worker_jwt is not None
+                code = await worker_mail.wait_code(worker_jwt, existing_ids)
             r_att = await client.post(
                 f"/v1/client/sign_ins/{si_id}/attempt_second_factor",
                 params=params,
@@ -319,7 +332,7 @@ class ClerkSessionCache:
             return False
         if not (account.get("email") and account.get("password")):
             return False
-        if outlook_pool.find_by_address(account.get("email")) is None:
+        if outlook_pool.find_by_address(account.get("email")) is None and not worker_mail.can_recover(account.get("email")):
             return False
         return (expire_at - time.time()) <= PROACTIVE_RELOGIN_WINDOW_SECONDS
 

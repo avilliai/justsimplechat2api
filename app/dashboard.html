@@ -577,15 +577,21 @@ dialog::backdrop{background:rgba(0,0,0,.68);backdrop-filter:blur(3px)}
     </div>
     <div class="field">
       <label for="regEmailMode">正式账号邮箱来源</label>
-      <select id="regEmailMode">
+      <select id="regEmailMode" onchange="toggleRegDomain()">
         <option value="outlook">Outlook OAuth 邮箱池</option>
         <option value="worker">Cloudflare Worker 临时邮箱</option>
       </select>
     </div>
+    <div class="field" id="regDomainWrap" style="display:none">
+      <label for="regEmailDomain">Cloudflare 域名选择</label>
+      <select id="regEmailDomain">
+        <option value="random">🎲 随机域名 (多域名防封)</option>
+      </select>
+    </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
       <div class="field" style="margin-bottom:0">
-        <label for="regCount">注册数量 (1 - 100)</label>
-        <input id="regCount" type="number" min="1" max="100" value="1">
+        <label for="regCount">注册数量</label>
+        <input id="regCount" type="number" min="1" value="1">
       </div>
       <div class="field" style="margin-bottom:0">
         <label for="regConcurrency">并发数量 (1 - 20)</label>
@@ -893,7 +899,7 @@ function renderAccounts() {
     const kindTag = x.kind === 'registered' ? '<span class="tag reg">正式</span>'
                   : x.kind === 'guest' ? '<span class="tag guest">Guest</span>'
                   : '<span class="tag">导入</span>';
-    const otpTag = x.has_outlook ? '<span class="tag otp" title="支持 7 天到期自动 Outlook 验证码续登">OTP 续期</span>' : '';
+    const otpTag = (x.has_outlook || x.has_worker_email) ? '<span class="tag otp" title="支持到期自动验证码续登">OTP 续期</span>' : '';
     const expLeft = typeof x.clerk_session_expire_at === 'number' ? x.clerk_session_expire_at - nowSec : null;
     const expHtml = expLeft != null
       ? `<span class="num" style="color:${expLeft < 86400 ? 'var(--amber)' : 'var(--text)'}">${formatDuration(expLeft)}</span><div style="font-size:11px;color:var(--muted)">60s JWT 自动续期</div>`
@@ -1109,7 +1115,7 @@ function openDetail(id) {
     ['Clerk 会话', x.clerk_session_id || '-'],
     ['Clerk 组织', x.clerk_org_id || '-'],
     ['会话到期', x.clerk_session_expire_at ? `${new Date(x.clerk_session_expire_at * 1000).toLocaleString()} (${formatDuration(x.clerk_session_expire_at - Date.now() / 1000)})` : '-'],
-    ['自动 OTP 续登', x.has_outlook ? '支持（已匹配 Outlook 邮箱凭据）' : '未匹配到 Outlook 邮箱凭据'],
+    ['自动 OTP 续登', x.has_outlook ? '支持（已匹配 Outlook 邮箱凭据）' : (x.has_worker_email ? '支持（Cloudflare 域名邮箱可恢复）' : '未匹配到可恢复邮箱凭据')],
     ['Cookie 摘要', x.cookie_hint || '-'],
     ['累计失败', String(x.failures || 0)],
     ['最近错误', x.last_error || '无'],
@@ -1200,14 +1206,34 @@ async function bulkAction(action) {
   } catch (e) { toast('批量操作失败: ' + e.message, 'err'); }
 }
 
+function toggleRegDomain() {
+  const mode = $('regEmailMode').value;
+  const wrap = $('regDomainWrap');
+  const sel = $('regEmailDomain');
+  wrap.style.display = mode === 'worker' ? 'block' : 'none';
+  if (mode === 'worker') {
+    const domains = (state.overview && state.overview.email_domains) || [];
+    const prev = sel.value || 'random';
+    sel.innerHTML = `<option value="random">🎲 随机域名 (${domains.length} 个)</option>`;
+    for (const d of domains) {
+      const opt = document.createElement('option');
+      opt.value = d;
+      opt.textContent = d;
+      sel.appendChild(opt);
+    }
+    if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+  }
+}
+
 async function startRegister() {
   try {
     const kind = $('regKind').value;
     const email_mode = $('regEmailMode').value;
-    const count = Math.max(1, Math.min(100, Number($('regCount').value) || 1));
+    const email_domain = email_mode === 'worker' ? $('regEmailDomain').value : null;
+    const count = Math.max(1, Number($('regCount').value) || 1);
     const concurrency = Math.max(1, Math.min(20, Number($('regConcurrency').value) || 2));
     localStorage.setItem('regConcurrency', String(concurrency));
-    await api('/register', { method: 'POST', body: JSON.stringify({ kind, email_mode, count, concurrency }) });
+    await api('/register', { method: 'POST', body: JSON.stringify({ kind, email_mode, email_domain, count, concurrency }) });
     closeModal('dlgRegister');
     switchTab('jobs');
     toast(`已启动 ${count} 个 ${kind} 注册任务（邮箱 ${email_mode}，并发 ${concurrency}）`, 'ok');

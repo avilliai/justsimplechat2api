@@ -9,7 +9,7 @@ def load_registration_env() -> None:
     reference = ROOT.parent / "artingai2api" / ".env"
     if reference.exists():
         values=dotenv_values(reference)
-        for name in ("WORKER_DOMAIN","EMAIL_DOMAIN","ADMIN_PASSWORD","POLL_TIMEOUT","POLL_INTERVAL"):
+        for name in ("WORKER_DOMAIN","EMAIL_DOMAIN","EMAIL_DOMAINS","ADMIN_PASSWORD","POLL_TIMEOUT","POLL_INTERVAL"):
             if values.get(name): os.environ.setdefault(name,str(values[name]))
 
 def env_bool(name: str, default: bool = False) -> bool:

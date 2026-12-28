@@ -9,14 +9,16 @@ from app.outlook import outlook_pool
 from app.proxy_pool import pool
 from app.turnstile import solver
 from app.upstream import UpstreamError, fetch_available_models, stream
+from app.worker_mail import worker_mail
 
 router=APIRouter()
 
 class RegisterBody(BaseModel):
-    count:int=Field(ge=1,le=100)
+    count:int=Field(ge=1)
     kind:str="registered"
     concurrency:int|None=Field(default=None,ge=1,le=20)
     email_mode:str=Field(default_factory=lambda:os.getenv("REGISTER_EMAIL_MODE","outlook"))
+    email_domain:str|None=None
 
 class CaptchaSubmitBody(BaseModel):
     token_id:str
@@ -63,6 +65,7 @@ def public_account(x:dict):
             "cookie_hint":x.get("cookie","")[:12]+"..." if x.get("cookie") else "",
             "has_password":bool(x.get("password")),
             "has_outlook":outlook_pool.find_by_address(x.get("email")) is not None,
+            "has_worker_email":worker_mail.can_recover(x.get("email")),
         }
     )
 
@@ -88,6 +91,8 @@ async def overview(s=Depends(state)):
         "imported":sum(x.get("kind")=="imported" for x in items),
         "earliest_session_expire_at":min(expiries) if expiries else None,
         "default_register_concurrency":max(1,min(20,int(os.getenv("REGISTER_CONCURRENCY","2")))),
+        "email_domains":worker_mail.domains(),
+        "worker_configured":worker_mail.is_configured(),
         "proxy":pool.status(),
         "turnstile":solver.status(),
         "jobs":list(s.registrations.jobs.values())[-20:],
@@ -201,7 +206,7 @@ async def delete(id:str,s=Depends(state)):
 async def register(body:RegisterBody,s=Depends(state)):
     if body.kind not in {"registered","guest"}: raise HTTPException(400,"kind must be registered or guest")
     if body.email_mode not in {"outlook","worker"}: raise HTTPException(400,"email_mode must be outlook or worker")
-    return await s.registrations.start(body.count,body.kind,body.concurrency,body.email_mode)
+    return await s.registrations.start(body.count,body.kind,body.concurrency,body.email_mode,email_domain=body.email_domain)
 
 @router.post("/register/{job_id}/captcha")
 async def submit_captcha(job_id:str,body:CaptchaSubmitBody,s=Depends(state)):

@@ -14,7 +14,7 @@ from app.http_pool import reset_proxy_transports
 
 logger = logging.getLogger(__name__)
 
-VALID_PROTOCOLS = {"http", "https", "socks5", "socks5h", "socks4"}
+VALID_PROTOCOLS = {"http", "https", "socks5", "socks5h"}
 VALID_STRATEGIES = {"round_robin", "adaptive", "sticky"}
 VALID_MODES = {"manual", "auto", "hybrid"}
 VALID_HYBRID_POLICIES = {"manual_first", "merge"}
@@ -310,7 +310,8 @@ class ProxyPool:
         if not self.config.source_url:
             return [], "PROXY_POOL_SOURCE_URL is empty"
         try:
-            async with httpx.AsyncClient(timeout=20, follow_redirects=True, trust_env=False) as c:
+            is_local = urlsplit(self.config.source_url).hostname in {"127.0.0.1", "localhost", "::1"}
+            async with httpx.AsyncClient(timeout=20, follow_redirects=True, trust_env=not is_local) as c:
                 resp = await c.get(self.config.source_url)
                 resp.raise_for_status()
                 ctype = (resp.headers.get("content-type") or "").lower()
@@ -476,7 +477,8 @@ class ProxyPool:
 
         async def _send():
             try:
-                async with httpx.AsyncClient(timeout=4, trust_env=False) as c:
+                is_local = urlsplit(fb_url).hostname in {"127.0.0.1", "localhost", "::1"}
+                async with httpx.AsyncClient(timeout=4, trust_env=not is_local) as c:
                     await c.post(
                         fb_url,
                         json={"proxy": proxy, "ok": ok, "target": "justsimple", "latency_ms": latency_ms, "reason": reason[:150]},

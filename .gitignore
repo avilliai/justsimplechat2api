@@ -3,10 +3,7 @@
 __pycache__/
 .pytest_cache/
 .idea/
-data/accounts.json
-data/proxy_source_cache.txt
-data/proxies.txt
-data/proxy_config.json
-data/outlook_used.json
+data/
 outlook_accounts.txt
+*.log
 
